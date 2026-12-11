@@ -78,8 +78,7 @@ class AutoScreenService : AccessibilityService() {
         if (event == null) return
         if (!NumberQueueManager.state.value.isRunning) return
         val pkg = event.packageName?.toString() ?: return
-        if (pkg == packageName) return
-        if (pkg != "com.android.systemui" && pkg !in TARGET_PACKAGES) return
+        if (pkg !in TARGET_PACKAGES) return
 
         evaluateTargetAppScreen()
     }
@@ -110,17 +109,6 @@ class AutoScreenService : AccessibilityService() {
         return result
     }
 
-    private fun getSystemUiRoots(): List<AccessibilityNodeInfo> {
-        val result = mutableListOf<AccessibilityNodeInfo>()
-        for (window in windows) {
-            val root = window.root ?: continue
-            if (root.packageName?.toString() == "com.android.systemui") {
-                result.add(root)
-            }
-        }
-        return result
-    }
-
     private fun findNodeInTargetWindows(keywords: List<String>, exactMatch: Boolean = false): AccessibilityNodeInfo? {
         for (root in getTargetAppRoots()) {
             val found = findNodeByText(root, keywords, exactMatch)
@@ -131,23 +119,6 @@ class AutoScreenService : AccessibilityService() {
 
     private fun hasTextInTargetWindows(keywords: List<String>): Boolean {
         return findNodeInTargetWindows(keywords, exactMatch = false) != null
-    }
-
-    private fun findVerifyNotifNode(): AccessibilityNodeInfo? {
-        val notifKeywords = listOf(
-            "Nomor belum diverifikasi",
-            "Ketuk untuk memverifikasi",
-            "Number not verified"
-        )
-        for (root in getSystemUiRoots()) {
-            val found = findNodeByText(root, notifKeywords, exactMatch = false)
-            if (found != null) return found
-        }
-        for (root in getTargetAppRoots()) {
-            val found = findNodeByText(root, notifKeywords, exactMatch = false)
-            if (found != null) return found
-        }
-        return null
     }
 
     private fun syncClipboardForGboard(number: String) {
@@ -168,33 +139,7 @@ class AutoScreenService : AccessibilityService() {
         val appRoots = getTargetAppRoots()
         if (appRoots.isEmpty()) return
 
-        val delayMs = NumberQueueManager.state.value.actionDelayMillis.coerceAtMost(600L)
-
-        // 1. Jika ada notifikasi "Nomor belum diverifikasi", pencet notifikasinya (bukan Back)
-        val verifyNotif = findVerifyNotifNode()
-        if (verifyNotif != null) {
-            executeLockedAction(delayMs) {
-                NumberQueueManager.updateStatusMessage("Ketuk notif verifikasi...")
-                clickNodeOrTap(verifyNotif)
-                currentStep = StepState.WAITING_FOR_PHONE_SCREEN
-            }
-            return
-        }
-
-        // 2. Jika terlihat "Verifikasi dengan cara lain", pencet tombol/teks tersebut setelah jeda
-        val verifyAnotherWayNode = findNodeInTargetWindows(
-            listOf("Verifikasi dengan cara lain", "Verify another way", "Try another way")
-        )
-        if (verifyAnotherWayNode != null) {
-            executeLockedAction(delayMs) {
-                NumberQueueManager.updateStatusMessage("Klik verifikasi cara lain...")
-                clickNodeOrTap(verifyAnotherWayNode)
-                currentStep = StepState.PROCEEDING_TO_OTP
-            }
-            return
-        }
-
-        // 3. Layar blokir login -> lanjut nomor berikutnya tanpa memencet Back
+        // 1. Deteksi blokir login agar langsung skip tanpa stuck
         val isBlockedScreen = hasTextInTargetWindows(
             listOf(
                 "Login tidak tersedia untuk saat ini",
@@ -207,11 +152,26 @@ class AutoScreenService : AccessibilityService() {
         if (isBlockedScreen) {
             executeLockedAction(200L) {
                 advanceToNextNumber("Skip: Login diblokir")
+                performGlobalAction(GLOBAL_ACTION_BACK)
             }
             return
         }
 
-        // 4. Layar kotak OTP
+        // 2. Jika terlihat "Verifikasi dengan cara lain", langsung klik setelah jeda
+        val verifyAnotherWayBtn = findNodeInTargetWindows(
+            listOf("Verifikasi dengan cara lain", "Verify another way", "Try another way")
+        )
+        if (verifyAnotherWayBtn != null) {
+            val actionDelay = NumberQueueManager.state.value.actionDelayMillis.coerceIn(150L, 1000L)
+            executeLockedAction(actionDelay) {
+                NumberQueueManager.updateStatusMessage("Klik verifikasi lain...")
+                clickNodeOrTap(verifyAnotherWayBtn)
+                currentStep = StepState.PROCEEDING_TO_OTP
+            }
+            return
+        }
+
+        // 3. Layar kotak OTP
         val isOtpBoxScreen = hasTextInTargetWindows(
             listOf(
                 "Masukkan kode", "Enter the code",
@@ -229,12 +189,12 @@ class AutoScreenService : AccessibilityService() {
             return
         }
 
-        // 5. Pilihan "Masukkan nomor lain"
+        // 4. Pilihan "Masukkan nomor lain"
         val otherNumberBtn = findNodeInTargetWindows(
             listOf("Masukkan nomor lain", "Enter another number", "Gunakan nomor lain")
         )
         if (hasTextInTargetWindows(listOf("Lanjutkan dengan", "Continue with")) && otherNumberBtn != null) {
-            executeLockedAction(delayMs) {
+            executeLockedAction(250L) {
                 NumberQueueManager.updateStatusMessage("Pilih nomor lain...")
                 clickNodeOrTap(otherNumberBtn)
                 currentStep = StepState.WAITING_FOR_PHONE_SCREEN
@@ -242,7 +202,7 @@ class AutoScreenService : AccessibilityService() {
             return
         }
 
-        // 6. Pop-up konfirmasi nomor
+        // 5. Pop-up konfirmasi nomor
         val isConfirmPopup = hasTextInTargetWindows(
             listOf(
                 "Apakah ini nomor yang benar",
@@ -265,13 +225,13 @@ class AutoScreenService : AccessibilityService() {
             }
         }
 
-        // 7. Pilih metode SMS
+        // 6. Pilih metode SMS
         val smsOptionNode = findNodeInTargetWindows(listOf("Terima SMS", "Receive SMS"))
         val isChooseMethodSheet = smsOptionNode != null ||
                 hasTextInTargetWindows(listOf("Pilih cara memverifikasi", "Choose a way to verify"))
 
         if (isChooseMethodSheet) {
-            executeLockedAction(delayMs) {
+            executeLockedAction(250L) {
                 if (smsOptionNode != null) {
                     NumberQueueManager.updateStatusMessage("Pilih Terima SMS...")
                     clickNodeOrTap(smsOptionNode)
@@ -288,14 +248,14 @@ class AutoScreenService : AccessibilityService() {
             return
         }
 
-        // 8. Layar pembuka WhatsApp
+        // 7. Layar pembuka WhatsApp
         val isPhoneScreenTitle = hasTextInTargetWindows(listOf("Masukkan nomor telepon", "Enter your phone number"))
         if (!isPhoneScreenTitle) {
             val enterBtn = findNodeInTargetWindows(
                 listOf("Setuju dan lanjutkan", "Agree and continue")
             )
             if (enterBtn != null) {
-                executeLockedAction(delayMs) {
+                executeLockedAction(250L) {
                     NumberQueueManager.updateStatusMessage("Masuk ke layar nomor...")
                     clickNodeOrTap(enterBtn)
                     currentStep = StepState.WAITING_FOR_PHONE_SCREEN
@@ -304,7 +264,7 @@ class AutoScreenService : AccessibilityService() {
             }
         }
 
-        // 9. Layar input nomor telepon
+        // 8. Layar input nomor telepon
         if (isPhoneScreenTitle) {
             var phoneEditText: AccessibilityNodeInfo? = null
             for (r in appRoots) {
@@ -315,6 +275,7 @@ class AutoScreenService : AccessibilityService() {
                 ?: findNodeInTargetWindows(listOf("Berikutnya", "Lanjut", "Next"))
 
             if (phoneEditText != null && nextBtn != null) {
+                val actionDelay = NumberQueueManager.state.value.actionDelayMillis
                 executeLockedAction(150L) {
                     if (activePhoneItem != null && currentStep != StepState.INPUTTING_NUMBER) {
                         NumberQueueManager.markCurrentAs(NumberStatus.SKIPPED, "Ganti nomor berikut")
@@ -334,7 +295,7 @@ class AutoScreenService : AccessibilityService() {
                     NumberQueueManager.updateStatusMessage("Ketik ${item.cleanNumber}...")
 
                     inputSingleFieldClean(phoneEditText, item.cleanNumber)
-                    delay(delayMs)
+                    delay(actionDelay.coerceAtMost(500L))
 
                     val freshNextBtn = findNodeInTargetWindows(listOf("Berikutnya", "Lanjut", "Next"), exactMatch = true)
                         ?: nextBtn
@@ -353,18 +314,6 @@ class AutoScreenService : AccessibilityService() {
             for (sec in maxSec downTo 1) {
                 if (!NumberQueueManager.state.value.isRunning || !isUserInsideTargetApp()) return@launch
                 NumberQueueManager.updateStatusMessage("Cek OTP (${sec}d)...")
-                val verifyNotif = findVerifyNotifNode()
-                if (verifyNotif != null) {
-                    clickNodeOrTap(verifyNotif)
-                    return@launch
-                }
-                val altVerify = findNodeInTargetWindows(
-                    listOf("Verifikasi dengan cara lain", "Verify another way", "Try another way")
-                )
-                if (altVerify != null) {
-                    clickNodeOrTap(altVerify)
-                    return@launch
-                }
                 if (hasTextInTargetWindows(listOf("Login tidak tersedia untuk saat ini", "Login tidak tersedia"))) {
                     advanceToNextNumber("Skip: Login diblokir")
                     return@launch
