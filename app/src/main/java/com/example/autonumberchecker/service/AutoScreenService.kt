@@ -78,6 +78,7 @@ class AutoScreenService : AccessibilityService() {
         if (event == null) return
         if (!NumberQueueManager.state.value.isRunning) return
         val pkg = event.packageName?.toString() ?: return
+        if (pkg == packageName) return
         if (pkg != "com.android.systemui" && pkg !in TARGET_PACKAGES) return
 
         evaluateTargetAppScreen()
@@ -158,19 +159,6 @@ class AutoScreenService : AccessibilityService() {
         if (!NumberQueueManager.state.value.isRunning) return
         if (isActionLocked.get()) return
 
-        val delayMs = NumberQueueManager.state.value.actionDelayMillis.coerceAtMost(600L)
-
-        // 1. Prioritas utama: jika notifikasi "Nomor belum diverifikasi" muncul, pencet notifikasinya dulu
-        val verifyNotif = findVerifyNotifNode()
-        if (verifyNotif != null && isUserInsideTargetApp()) {
-            executeLockedAction(delayMs) {
-                NumberQueueManager.updateStatusMessage("Ketuk notif verifikasi...")
-                clickNodeOrTap(verifyNotif)
-                currentStep = StepState.WAITING_FOR_PHONE_SCREEN
-            }
-            return
-        }
-
         if (!isUserInsideTargetApp()) {
             otpWatchJob?.cancel()
             NumberQueueManager.updateStatusMessage("Menunggu di WA...")
@@ -179,6 +167,19 @@ class AutoScreenService : AccessibilityService() {
 
         val appRoots = getTargetAppRoots()
         if (appRoots.isEmpty()) return
+
+        val delayMs = NumberQueueManager.state.value.actionDelayMillis.coerceAtMost(600L)
+
+        // 1. Jika ada notifikasi "Nomor belum diverifikasi", pencet notifikasinya (bukan Back)
+        val verifyNotif = findVerifyNotifNode()
+        if (verifyNotif != null) {
+            executeLockedAction(delayMs) {
+                NumberQueueManager.updateStatusMessage("Ketuk notif verifikasi...")
+                clickNodeOrTap(verifyNotif)
+                currentStep = StepState.WAITING_FOR_PHONE_SCREEN
+            }
+            return
+        }
 
         // 2. Jika terlihat "Verifikasi dengan cara lain", pencet tombol/teks tersebut setelah jeda
         val verifyAnotherWayNode = findNodeInTargetWindows(
@@ -403,7 +404,7 @@ class AutoScreenService : AccessibilityService() {
         serviceScope.launch {
             try {
                 if (delayMs > 0L) delay(delayMs)
-                if (NumberQueueManager.state.value.isRunning) {
+                if (NumberQueueManager.state.value.isRunning && isUserInsideTargetApp()) {
                     block()
                 }
             } finally {
@@ -494,14 +495,12 @@ class AutoScreenService : AccessibilityService() {
     private fun clickNodeOrTap(node: AccessibilityNodeInfo?): Boolean {
         if (node == null) return false
         var current: AccessibilityNodeInfo? = node
-        var depth = 0
-        while (current != null && depth < 6) {
+        while (current != null) {
             if (current.isClickable) {
                 val clicked = current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                 if (clicked) return true
             }
             current = current.parent
-            depth++
         }
 
         val rect = Rect()
@@ -510,7 +509,7 @@ class AutoScreenService : AccessibilityService() {
             val path = Path().apply {
                 moveTo(rect.centerX().toFloat(), rect.centerY().toFloat())
             }
-            val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 50L)
             val gesture = GestureDescription.Builder().addStroke(stroke).build()
             return dispatchGesture(gesture, null, null)
         }
