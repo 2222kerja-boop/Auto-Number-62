@@ -23,7 +23,9 @@ class AutoScreenService : AccessibilityService() {
         var instance: AutoScreenService? = null
             private set
 
+        private const val W4B_PACKAGE = "com.whatsapp.w4b"
         private val TARGET_PACKAGES = setOf("com.whatsapp.w4b", "com.whatsapp")
+        private const val RELAUNCH_COOLDOWN_MS = 2500L
     }
 
     private enum class StepState {
@@ -40,6 +42,7 @@ class AutoScreenService : AccessibilityService() {
     private var activePhoneItem: PhoneItem? = null
     private var otpWatchJob: Job? = null
     private var screenPollerJob: Job? = null
+    private var lastRelaunchTimeMs = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -58,6 +61,7 @@ class AutoScreenService : AccessibilityService() {
         isActionLocked.set(false)
         currentStep = StepState.WAITING_FOR_PHONE_SCREEN
         activePhoneItem = null
+        lastRelaunchTimeMs = 0L
 
         screenPollerJob = serviceScope.launch {
             while (isActive && NumberQueueManager.state.value.isRunning) {
@@ -78,13 +82,50 @@ class AutoScreenService : AccessibilityService() {
         if (event == null) return
         if (!NumberQueueManager.state.value.isRunning) return
         val pkg = event.packageName?.toString() ?: return
-        if (pkg !in TARGET_PACKAGES) return
+        if (pkg == packageName) return
 
+        if (event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
+            val notifText = event.text?.joinToString(" ")?.lowercase().orEmpty()
+            if (notifText.contains("nomor belum diverifikasi") || notifText.contains("number not verified")) {
+                triggerOpenWaBusinessIfNeeded("Notifikasi belum diverifikasi -> Buka WA Business...")
+                return
+            }
+        }
+
+        if (pkg !in TARGET_PACKAGES && pkg != "com.android.systemui") return
         evaluateTargetAppScreen()
     }
 
     override fun onInterrupt() {
         stopAutomationCycle()
+    }
+
+    private fun hasUnverifiedNotificationVisible(): Boolean {
+        val keywords = listOf("Nomor belum diverifikasi", "Ketuk untuk memverifikasi", "Number not verified")
+        for (window in windows) {
+            val root = window.root ?: continue
+            if (findNodeByText(root, keywords, exactMatch = false) != null) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun triggerOpenWaBusinessIfNeeded(statusMsg: String) {
+        if (!NumberQueueManager.state.value.isRunning) return
+        val now = System.currentTimeMillis()
+        if (now - lastRelaunchTimeMs < RELAUNCH_COOLDOWN_MS) return
+        lastRelaunchTimeMs = now
+
+        otpWatchJob?.cancel()
+        currentStep = StepState.WAITING_FOR_PHONE_SCREEN
+        NumberQueueManager.updateStatusMessage(statusMsg)
+
+        val launchIntent = packageManager.getLaunchIntentForPackage(W4B_PACKAGE)
+        if (launchIntent != null) {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            startActivity(launchIntent)
+        }
     }
 
     private fun isUserInsideTargetApp(): Boolean {
@@ -130,16 +171,21 @@ class AutoScreenService : AccessibilityService() {
         if (!NumberQueueManager.state.value.isRunning) return
         if (isActionLocked.get()) return
 
+        // Jika berada di luar WA Business/WA dan muncul notifikasi "Nomor belum diverifikasi" (atau sudah kembali ke home screen)
         if (!isUserInsideTargetApp()) {
             otpWatchJob?.cancel()
-            NumberQueueManager.updateStatusMessage("Menunggu di WA...")
+            if (hasUnverifiedNotificationVisible()) {
+                triggerOpenWaBusinessIfNeeded("Belum diverifikasi -> Buka WA Business...")
+            } else {
+                NumberQueueManager.updateStatusMessage("Menunggu di WA...")
+            }
             return
         }
 
         val appRoots = getTargetAppRoots()
         if (appRoots.isEmpty()) return
 
-        // 1. Deteksi blokir login agar langsung skip tanpa stuck
+        // 1. Deteksi blokir login -> tandai skip lalu buka ulang WA Business
         val isBlockedScreen = hasTextInTargetWindows(
             listOf(
                 "Login tidak tersedia untuk saat ini",
@@ -152,7 +198,7 @@ class AutoScreenService : AccessibilityService() {
         if (isBlockedScreen) {
             executeLockedAction(200L) {
                 advanceToNextNumber("Skip: Login diblokir")
-                performGlobalAction(GLOBAL_ACTION_BACK)
+                triggerOpenWaBusinessIfNeeded("Login diblokir -> Buka WA Business...")
             }
             return
         }
@@ -316,6 +362,7 @@ class AutoScreenService : AccessibilityService() {
                 NumberQueueManager.updateStatusMessage("Cek OTP (${sec}d)...")
                 if (hasTextInTargetWindows(listOf("Login tidak tersedia untuk saat ini", "Login tidak tersedia"))) {
                     advanceToNextNumber("Skip: Login diblokir")
+                    triggerOpenWaBusinessIfNeeded("Login diblokir -> Buka WA Business...")
                     return@launch
                 }
                 delay(1000L)
@@ -353,7 +400,7 @@ class AutoScreenService : AccessibilityService() {
         serviceScope.launch {
             try {
                 if (delayMs > 0L) delay(delayMs)
-                if (NumberQueueManager.state.value.isRunning && isUserInsideTargetApp()) {
+                if (NumberQueueManager.state.value.isRunning) {
                     block()
                 }
             } finally {
