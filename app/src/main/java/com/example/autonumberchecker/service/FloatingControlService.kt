@@ -1,4 +1,4 @@
-selectedOrNextelectedOrNextackage com.example.autonumberchecker.service
+package com.example.autonumberchecker.service
 
 import android.annotation.SuppressLint
 import android.app.Notification
@@ -62,7 +62,7 @@ class FloatingControlService : Service() {
         val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, channelId)
                 .setContentTitle("AutoNumber AI +62 Aktif")
-                .setContentText("Sinkron dengan lobi & Gboard")
+                .setContentText("Sinkron dengan WA Business & Gboard")
                 .setSmallIcon(android.R.drawable.ic_media_play)
                 .build()
         } else {
@@ -201,6 +201,16 @@ class FloatingControlService : Service() {
         windowManager.addView(overlayView, params)
     }
 
+    private fun openWhatsAppBusiness() {
+        val launchIntent = packageManager.getLaunchIntentForPackage("com.whatsapp.w4b")
+        if (launchIntent != null) {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(launchIntent)
+        } else {
+            Toast.makeText(this, "WA Business tidak terpasang", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun toggleAutomation() {
         val current = NumberQueueManager.state.value
         if (current.isRunning) {
@@ -227,9 +237,9 @@ class FloatingControlService : Service() {
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 clipboard.setPrimaryClip(ClipData.newPlainText("gboard_phone_number", selectedOrNext.cleanNumber))
             }
-            NumberQueueManager.setRunning(true, "Memindai layar...")
+            NumberQueueManager.setRunning(true, "Membuka WA Business...")
             service.startAutomationCycle()
-            service.openWaBusiness()
+            openWhatsAppBusiness()
         }
     }
 
