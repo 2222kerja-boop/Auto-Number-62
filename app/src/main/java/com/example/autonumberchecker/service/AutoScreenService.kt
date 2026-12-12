@@ -23,26 +23,15 @@ class AutoScreenService : AccessibilityService() {
         var instance: AutoScreenService? = null
             private set
 
-        private const val W4B_PACKAGE = "com.whatsapp.w4b"
+        private const val WA_BUSINESS_PKG = "com.whatsapp.w4b"
         private val TARGET_PACKAGES = setOf("com.whatsapp.w4b", "com.whatsapp")
-        private const val RELAUNCH_COOLDOWN_MS = 2500L
-    }
-
-    private enum class StepState {
-        IDLE,
-        WAITING_FOR_PHONE_SCREEN,
-        INPUTTING_NUMBER,
-        PROCEEDING_TO_OTP,
-        AT_OTP_SCREEN
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val isActionLocked = AtomicBoolean(false)
-    private var currentStep = StepState.IDLE
-    private var activePhoneItem: PhoneItem? = null
-    private var otpWatchJob: Job? = null
+    private var lastProcessedNumber: PhoneItem? = null
+    private var lastLaunchAttemptMs = 0L
     private var screenPollerJob: Job? = null
-    private var lastRelaunchTimeMs = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -56,25 +45,20 @@ class AutoScreenService : AccessibilityService() {
     }
 
     fun startAutomationCycle() {
-        otpWatchJob?.cancel()
         screenPollerJob?.cancel()
         isActionLocked.set(false)
-        currentStep = StepState.WAITING_FOR_PHONE_SCREEN
-        activePhoneItem = null
-        lastRelaunchTimeMs = 0L
+        lastProcessedNumber = null
 
         screenPollerJob = serviceScope.launch {
             while (isActive && NumberQueueManager.state.value.isRunning) {
-                evaluateTargetAppScreen()
+                evaluateScreen()
                 delay(350L)
             }
         }
     }
 
     fun stopAutomationCycle() {
-        otpWatchJob?.cancel()
         screenPollerJob?.cancel()
-        currentStep = StepState.IDLE
         isActionLocked.set(false)
     }
 
@@ -83,55 +67,39 @@ class AutoScreenService : AccessibilityService() {
         if (!NumberQueueManager.state.value.isRunning) return
         val pkg = event.packageName?.toString() ?: return
         if (pkg == packageName) return
+        if (pkg !in TARGET_PACKAGES && !isHomeOrLauncher(pkg)) return
 
-        if (event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
-            val notifText = event.text?.joinToString(" ")?.lowercase().orEmpty()
-            if (notifText.contains("nomor belum diverifikasi") || notifText.contains("number not verified")) {
-                triggerOpenWaBusinessIfNeeded("Notifikasi belum diverifikasi -> Buka WA Business...")
-                return
-            }
-        }
-
-        if (pkg !in TARGET_PACKAGES && pkg != "com.android.systemui") return
-        evaluateTargetAppScreen()
+        evaluateScreen()
     }
 
     override fun onInterrupt() {
         stopAutomationCycle()
     }
 
-    private fun hasUnverifiedNotificationVisible(): Boolean {
-        val keywords = listOf("Nomor belum diverifikasi", "Ketuk untuk memverifikasi", "Number not verified")
-        for (window in windows) {
-            val root = window.root ?: continue
-            if (findNodeByText(root, keywords, exactMatch = false) != null) {
-                return true
-            }
-        }
-        return false
-    }
-
-    private fun triggerOpenWaBusinessIfNeeded(statusMsg: String) {
-        if (!NumberQueueManager.state.value.isRunning) return
-        val now = System.currentTimeMillis()
-        if (now - lastRelaunchTimeMs < RELAUNCH_COOLDOWN_MS) return
-        lastRelaunchTimeMs = now
-
-        otpWatchJob?.cancel()
-        currentStep = StepState.WAITING_FOR_PHONE_SCREEN
-        NumberQueueManager.updateStatusMessage(statusMsg)
-
-        val launchIntent = packageManager.getLaunchIntentForPackage(W4B_PACKAGE)
-        if (launchIntent != null) {
-            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            startActivity(launchIntent)
-        }
+    private fun isHomeOrLauncher(pkg: String): Boolean {
+        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val resolveInfo = packageManager.resolveActivity(homeIntent, 0)
+        val launcherPkg = resolveInfo?.activityInfo?.packageName
+        return pkg == launcherPkg || pkg.contains("launcher", ignoreCase = true)
     }
 
     private fun isUserInsideTargetApp(): Boolean {
         val activePkg = rootInActiveWindow?.packageName?.toString()
         if (activePkg in TARGET_PACKAGES) return true
         return windows.any { it.root?.packageName?.toString() in TARGET_PACKAGES }
+    }
+
+    private fun openWhatsAppBusinessIfNeeded() {
+        val now = System.currentTimeMillis()
+        if (now - lastLaunchAttemptMs < 1800L) return
+        lastLaunchAttemptMs = now
+
+        val intent = packageManager.getLaunchIntentForPackage(WA_BUSINESS_PKG)
+            ?: packageManager.getLaunchIntentForPackage("com.whatsapp")
+        if (intent != null) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            startActivity(intent)
+        }
     }
 
     private fun getTargetAppRoots(): List<AccessibilityNodeInfo> {
@@ -167,17 +135,15 @@ class AutoScreenService : AccessibilityService() {
         clipboard.setPrimaryClip(ClipData.newPlainText("gboard_phone_number", number))
     }
 
-    private fun evaluateTargetAppScreen() {
+    private fun evaluateScreen() {
         if (!NumberQueueManager.state.value.isRunning) return
         if (isActionLocked.get()) return
 
-        // Jika berada di luar WA Business/WA dan muncul notifikasi "Nomor belum diverifikasi" (atau sudah kembali ke home screen)
+        // Jika berada di home screen / di luar WA saat berjalan, buka WA Business kembali
         if (!isUserInsideTargetApp()) {
-            otpWatchJob?.cancel()
-            if (hasUnverifiedNotificationVisible()) {
-                triggerOpenWaBusinessIfNeeded("Belum diverifikasi -> Buka WA Business...")
-            } else {
-                NumberQueueManager.updateStatusMessage("Menunggu di WA...")
+            NumberQueueManager.updateStatusMessage("Membuka WA Business...")
+            executeLockedAction(250L) {
+                openWhatsAppBusinessIfNeeded()
             }
             return
         }
@@ -185,25 +151,7 @@ class AutoScreenService : AccessibilityService() {
         val appRoots = getTargetAppRoots()
         if (appRoots.isEmpty()) return
 
-        // 1. Deteksi blokir login -> tandai skip lalu buka ulang WA Business
-        val isBlockedScreen = hasTextInTargetWindows(
-            listOf(
-                "Login tidak tersedia untuk saat ini",
-                "Login tidak tersedia",
-                "tidak bisa memasukkan Anda saat ini",
-                "coba lagi nanti",
-                "try again later"
-            )
-        )
-        if (isBlockedScreen) {
-            executeLockedAction(200L) {
-                advanceToNextNumber("Skip: Login diblokir")
-                triggerOpenWaBusinessIfNeeded("Login diblokir -> Buka WA Business...")
-            }
-            return
-        }
-
-        // 2. Jika terlihat "Verifikasi dengan cara lain", langsung klik setelah jeda
+        // 1. Jika ada "Verifikasi dengan cara lain", klik (tidak ganti nomor)
         val verifyAnotherWayBtn = findNodeInTargetWindows(
             listOf("Verifikasi dengan cara lain", "Verify another way", "Try another way")
         )
@@ -212,43 +160,11 @@ class AutoScreenService : AccessibilityService() {
             executeLockedAction(actionDelay) {
                 NumberQueueManager.updateStatusMessage("Klik verifikasi lain...")
                 clickNodeOrTap(verifyAnotherWayBtn)
-                currentStep = StepState.PROCEEDING_TO_OTP
             }
             return
         }
 
-        // 3. Layar kotak OTP
-        val isOtpBoxScreen = hasTextInTargetWindows(
-            listOf(
-                "Masukkan kode", "Enter the code",
-                "Kode 6 digit", "6-digit code",
-                "Kirim ulang SMS", "Resend SMS",
-                "Tidak menerima kode", "Didn't receive a code"
-            )
-        )
-        if (isOtpBoxScreen) {
-            if (currentStep != StepState.AT_OTP_SCREEN) {
-                currentStep = StepState.AT_OTP_SCREEN
-                NumberQueueManager.updateStatusMessage("Di kotak OTP...")
-                startOtpCheckWindow()
-            }
-            return
-        }
-
-        // 4. Pilihan "Masukkan nomor lain"
-        val otherNumberBtn = findNodeInTargetWindows(
-            listOf("Masukkan nomor lain", "Enter another number", "Gunakan nomor lain")
-        )
-        if (hasTextInTargetWindows(listOf("Lanjutkan dengan", "Continue with")) && otherNumberBtn != null) {
-            executeLockedAction(250L) {
-                NumberQueueManager.updateStatusMessage("Pilih nomor lain...")
-                clickNodeOrTap(otherNumberBtn)
-                currentStep = StepState.WAITING_FOR_PHONE_SCREEN
-            }
-            return
-        }
-
-        // 5. Pop-up konfirmasi nomor
+        // 2. Pop-up konfirmasi nomor: klik Ya / OK saja, JANGAN ganti nomor di sini
         val isConfirmPopup = hasTextInTargetWindows(
             listOf(
                 "Apakah ini nomor yang benar",
@@ -265,36 +181,12 @@ class AutoScreenService : AccessibilityService() {
                 executeLockedAction(200L) {
                     NumberQueueManager.updateStatusMessage("Konfirmasi nomor...")
                     clickNodeOrTap(confirmBtn)
-                    currentStep = StepState.PROCEEDING_TO_OTP
                 }
                 return
             }
         }
 
-        // 6. Pilih metode SMS
-        val smsOptionNode = findNodeInTargetWindows(listOf("Terima SMS", "Receive SMS"))
-        val isChooseMethodSheet = smsOptionNode != null ||
-                hasTextInTargetWindows(listOf("Pilih cara memverifikasi", "Choose a way to verify"))
-
-        if (isChooseMethodSheet) {
-            executeLockedAction(250L) {
-                if (smsOptionNode != null) {
-                    NumberQueueManager.updateStatusMessage("Pilih Terima SMS...")
-                    clickNodeOrTap(smsOptionNode)
-                    delay(300L)
-                }
-                val lanjutBtn = findNodeInTargetWindows(listOf("Lanjut", "Continue", "Next"), exactMatch = true)
-                    ?: findNodeInTargetWindows(listOf("Lanjut", "Continue", "Next"))
-                if (lanjutBtn != null) {
-                    NumberQueueManager.updateStatusMessage("Ketuk Lanjut...")
-                    clickNodeOrTap(lanjutBtn)
-                }
-                currentStep = StepState.PROCEEDING_TO_OTP
-            }
-            return
-        }
-
-        // 7. Layar pembuka WhatsApp
+        // 3. Layar pembuka WhatsApp ("Setuju dan lanjutkan")
         val isPhoneScreenTitle = hasTextInTargetWindows(listOf("Masukkan nomor telepon", "Enter your phone number"))
         if (!isPhoneScreenTitle) {
             val enterBtn = findNodeInTargetWindows(
@@ -304,13 +196,12 @@ class AutoScreenService : AccessibilityService() {
                 executeLockedAction(250L) {
                     NumberQueueManager.updateStatusMessage("Masuk ke layar nomor...")
                     clickNodeOrTap(enterBtn)
-                    currentStep = StepState.WAITING_FOR_PHONE_SCREEN
                 }
                 return
             }
         }
 
-        // 8. Layar input nomor telepon
+        // 4. Kotak memasukkan nomor telepon: ganti nomor/skip HANYA terjadi di sini
         if (isPhoneScreenTitle) {
             var phoneEditText: AccessibilityNodeInfo? = null
             for (r in appRoots) {
@@ -323,20 +214,20 @@ class AutoScreenService : AccessibilityService() {
             if (phoneEditText != null && nextBtn != null) {
                 val actionDelay = NumberQueueManager.state.value.actionDelayMillis
                 executeLockedAction(150L) {
-                    if (activePhoneItem != null && currentStep != StepState.INPUTTING_NUMBER) {
-                        NumberQueueManager.markCurrentAs(NumberStatus.SKIPPED, "Ganti nomor berikut")
-                        activePhoneItem = null
+                    // Jika sebelumnya sudah memproses satu nomor dan kini kembali ke kotak input nomor,
+                    // tandai nomor sebelumnya sebagai SKIPPED lalu pindah ke nomor berikutnya
+                    if (lastProcessedNumber != null) {
+                        NumberQueueManager.markCurrentAs(NumberStatus.SKIPPED, "Ganti nomor")
+                        lastProcessedNumber = null
                     }
 
-                    val item = activePhoneItem ?: NumberQueueManager.acquireNextPending()
+                    val item = NumberQueueManager.acquireNextPending()
                     if (item == null) {
                         NumberQueueManager.setRunning(false, "Selesai (Antrean habis)")
-                        currentStep = StepState.IDLE
                         return@executeLockedAction
                     }
 
-                    activePhoneItem = item
-                    currentStep = StepState.INPUTTING_NUMBER
+                    lastProcessedNumber = item
                     syncClipboardForGboard(item.cleanNumber)
                     NumberQueueManager.updateStatusMessage("Ketik ${item.cleanNumber}...")
 
@@ -346,53 +237,9 @@ class AutoScreenService : AccessibilityService() {
                     val freshNextBtn = findNodeInTargetWindows(listOf("Berikutnya", "Lanjut", "Next"), exactMatch = true)
                         ?: nextBtn
                     clickNodeOrTap(freshNextBtn)
-
-                    currentStep = StepState.PROCEEDING_TO_OTP
                 }
             }
         }
-    }
-
-    private fun startOtpCheckWindow() {
-        otpWatchJob?.cancel()
-        otpWatchJob = serviceScope.launch {
-            val maxSec = NumberQueueManager.state.value.otpTimeoutSeconds.coerceIn(3, 20)
-            for (sec in maxSec downTo 1) {
-                if (!NumberQueueManager.state.value.isRunning || !isUserInsideTargetApp()) return@launch
-                NumberQueueManager.updateStatusMessage("Cek OTP (${sec}d)...")
-                if (hasTextInTargetWindows(listOf("Login tidak tersedia untuk saat ini", "Login tidak tersedia"))) {
-                    advanceToNextNumber("Skip: Login diblokir")
-                    triggerOpenWaBusinessIfNeeded("Login diblokir -> Buka WA Business...")
-                    return@launch
-                }
-                delay(1000L)
-            }
-            if (NumberQueueManager.state.value.isRunning &&
-                isUserInsideTargetApp() &&
-                currentStep == StepState.AT_OTP_SCREEN
-            ) {
-                advanceToNextNumber("Skip: Timeout OTP")
-            }
-        }
-    }
-
-    private suspend fun advanceToNextNumber(reason: String) {
-        otpWatchJob?.cancel()
-        NumberQueueManager.markCurrentAs(NumberStatus.SKIPPED, reason)
-        activePhoneItem = null
-
-        val nextPending = NumberQueueManager.state.value.items.firstOrNull { it.status == NumberStatus.PENDING }
-        if (nextPending != null) {
-            syncClipboardForGboard(nextPending.cleanNumber)
-        } else {
-            NumberQueueManager.setRunning(false, "Selesai (Antrean habis)")
-            currentStep = StepState.IDLE
-            return
-        }
-
-        currentStep = StepState.WAITING_FOR_PHONE_SCREEN
-        delay(200L)
-        evaluateTargetAppScreen()
     }
 
     private fun executeLockedAction(delayMs: Long, block: suspend () -> Unit) {
