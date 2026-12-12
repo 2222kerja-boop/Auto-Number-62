@@ -56,14 +56,31 @@ class AutoScreenService : AccessibilityService() {
 
     fun openWaBusiness(force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (!force && now - lastLaunchAttemptMs < 2500L) return
+        if (!force && now - lastLaunchAttemptMs < 4000L) return
         lastLaunchAttemptMs = now
 
-        val intent = packageManager.getLaunchIntentForPackage(WA_BUSINESS_PACKAGE)
-            ?: packageManager.getLaunchIntentForPackage("com.whatsapp")
-        if (intent != null) {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            startActivity(intent)
+        val targetPkg = listOf(WA_BUSINESS_PACKAGE, "com.whatsapp").firstOrNull { pkg ->
+            packageManager.getLaunchIntentForPackage(pkg) != null
+        }
+
+        val launchIntent = if (targetPkg != null) {
+            packageManager.getLaunchIntentForPackage(targetPkg)
+        } else {
+            Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                setPackage(WA_BUSINESS_PACKAGE)
+            }
+        } ?: return
+
+        launchIntent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+        )
+
+        try {
+            startActivity(launchIntent)
+        } catch (_: Exception) {
+            NumberQueueManager.updateStatusMessage("Ketuk WA Business...")
         }
     }
 
@@ -78,7 +95,7 @@ class AutoScreenService : AccessibilityService() {
         screenPollerJob = serviceScope.launch {
             while (isActive && NumberQueueManager.state.value.isRunning) {
                 evaluateTargetAppScreen()
-                delay(350L)
+                delay(if (isUserInsideTargetApp()) 350L else 1000L)
             }
         }
     }
@@ -95,6 +112,7 @@ class AutoScreenService : AccessibilityService() {
         if (!NumberQueueManager.state.value.isRunning) return
         val pkg = event.packageName?.toString() ?: return
         if (pkg == packageName) return
+        if (pkg != "com.android.systemui" && pkg !in TARGET_PACKAGES) return
 
         evaluateTargetAppScreen()
     }
@@ -146,10 +164,9 @@ class AutoScreenService : AccessibilityService() {
         if (!NumberQueueManager.state.value.isRunning) return
         if (isActionLocked.get()) return
 
-        // Jika keluar ke Home Screen atau belum di WA Business, buka WA Business lagi
         if (!isUserInsideTargetApp()) {
             otpWatchJob?.cancel()
-            NumberQueueManager.updateStatusMessage("Buka WA Business...")
+            NumberQueueManager.updateStatusMessage("Menunggu di WA...")
             openWaBusiness()
             return
         }
@@ -157,7 +174,7 @@ class AutoScreenService : AccessibilityService() {
         val appRoots = getTargetAppRoots()
         if (appRoots.isEmpty()) return
 
-        // 1. Layar blokir -> Skip, Back, lalu buka kembali WA Business
+        // 1. Layar blokir -> Skip, Back, lalu lanjut nomor berikutnya
         val isBlockedScreen = hasTextInTargetWindows(
             listOf(
                 "Login tidak tersedia untuk saat ini",
@@ -171,10 +188,6 @@ class AutoScreenService : AccessibilityService() {
             executeLockedAction(200L) {
                 advanceToNextNumber("Skip: Login diblokir")
                 performGlobalAction(GLOBAL_ACTION_BACK)
-                delay(400L)
-                if (NumberQueueManager.state.value.isRunning && !isUserInsideTargetApp()) {
-                    openWaBusiness(force = true)
-                }
             }
             return
         }
@@ -336,17 +349,13 @@ class AutoScreenService : AccessibilityService() {
             for (sec in maxSec downTo 1) {
                 if (!NumberQueueManager.state.value.isRunning) return@launch
                 if (!isUserInsideTargetApp()) {
-                    openWaBusiness()
+                    NumberQueueManager.updateStatusMessage("Menunggu di WA...")
                     return@launch
                 }
                 NumberQueueManager.updateStatusMessage("Cek OTP (${sec}d)...")
                 if (hasTextInTargetWindows(listOf("Login tidak tersedia untuk saat ini", "Login tidak tersedia"))) {
                     advanceToNextNumber("Skip: Login diblokir")
                     performGlobalAction(GLOBAL_ACTION_BACK)
-                    delay(400L)
-                    if (NumberQueueManager.state.value.isRunning && !isUserInsideTargetApp()) {
-                        openWaBusiness(force = true)
-                    }
                     return@launch
                 }
                 delay(1000L)
@@ -384,7 +393,7 @@ class AutoScreenService : AccessibilityService() {
         serviceScope.launch {
             try {
                 if (delayMs > 0L) delay(delayMs)
-                if (NumberQueueManager.state.value.isRunning) {
+                if (NumberQueueManager.state.value.isRunning && isUserInsideTargetApp()) {
                     block()
                 }
             } finally {
