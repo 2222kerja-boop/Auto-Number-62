@@ -62,7 +62,7 @@ class FloatingControlService : Service() {
         val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, channelId)
                 .setContentTitle("AutoNumber AI +62 Aktif")
-                .setContentText("Sinkron dengan WA Business & Gboard")
+                .setContentText("Sinkron dengan WhatsApp & Gboard")
                 .setSmallIcon(android.R.drawable.ic_media_play)
                 .build()
         } else {
@@ -201,13 +201,13 @@ class FloatingControlService : Service() {
         windowManager.addView(overlayView, params)
     }
 
-    fun openWhatsAppBusiness() {
-        val launchIntent = packageManager.getLaunchIntentForPackage("com.whatsapp.w4b")
+    private fun openWhatsApp() {
+        val launchIntent = packageManager.getLaunchIntentForPackage("com.whatsapp")
         if (launchIntent != null) {
-            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             startActivity(launchIntent)
         } else {
-            Toast.makeText(this, "WA Business tidak terpasang", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "WhatsApp tidak terpasang", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -237,9 +237,9 @@ class FloatingControlService : Service() {
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 clipboard.setPrimaryClip(ClipData.newPlainText("gboard_phone_number", selectedOrNext.cleanNumber))
             }
-            NumberQueueManager.setRunning(true, "Membuka WA Business...")
+            NumberQueueManager.setRunning(true, "Membuka WhatsApp...")
             service.startAutomationCycle()
-            openWhatsAppBusiness()
+            openWhatsApp()
         }
     }
 
