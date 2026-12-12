@@ -139,7 +139,6 @@ class AutoScreenService : AccessibilityService() {
         if (!NumberQueueManager.state.value.isRunning) return
         if (isActionLocked.get()) return
 
-        // Jika berada di home screen / di luar WA saat berjalan, buka WA Business kembali
         if (!isUserInsideTargetApp()) {
             NumberQueueManager.updateStatusMessage("Membuka WA Business...")
             executeLockedAction(250L) {
@@ -151,7 +150,27 @@ class AutoScreenService : AccessibilityService() {
         val appRoots = getTargetAppRoots()
         if (appRoots.isEmpty()) return
 
-        // 1. Layar "Login tidak tersedia untuk saat ini" -> tekan kembali / back
+        // 1. Jika muncul pesan "Anda mencoba mendaftarkan ... baru-baru ini. Harap tunggu sebelum meminta kode..." -> klik "Nomor telepon salah?"
+        val hasRecentAttemptWaitMsg = hasTextInTargetWindows(
+            listOf(
+                "baru-baru ini. Harap tunggu sebelum meminta kode",
+                "mendaftarkan",
+                "Harap tunggu sebelum meminta kode melalui SMS atau panggilan telepon"
+            )
+        )
+        val wrongPhoneBtn = findNodeInTargetWindows(
+            listOf("Nomor telepon salah?", "Nomor telepon salah", "Nomor salah?", "Wrong number?", "Wrong phone number?")
+        )
+        if (hasRecentAttemptWaitMsg && wrongPhoneBtn != null) {
+            val actionDelay = NumberQueueManager.state.value.actionDelayMillis.coerceIn(150L, 1000L)
+            executeLockedAction(actionDelay) {
+                NumberQueueManager.updateStatusMessage("Klik nomor telepon salah...")
+                clickNodeOrTap(wrongPhoneBtn)
+            }
+            return
+        }
+
+        // 2. Layar "Login tidak tersedia untuk saat ini" -> tekan kembali / back
         val isLoginUnavailable = hasTextInTargetWindows(
             listOf(
                 "Login tidak tersedia untuk saat ini",
@@ -168,7 +187,7 @@ class AutoScreenService : AccessibilityService() {
             return
         }
 
-        // 2. Pilihan "Terima SMS" dan tombol "Lanjut"
+        // 3. Pilihan "Terima SMS" dan tombol "Lanjut"
         val smsOptionNode = findNodeInTargetWindows(listOf("Terima SMS", "Receive SMS"))
         val isChooseMethodSheet = smsOptionNode != null ||
                 hasTextInTargetWindows(listOf("Pilih cara memverifikasi", "Choose a way to verify"))
@@ -191,7 +210,7 @@ class AutoScreenService : AccessibilityService() {
             return
         }
 
-        // 3. Tombol "Verifikasi dengan cara lain"
+        // 4. Tombol "Verifikasi dengan cara lain"
         val verifyAnotherWayBtn = findNodeInTargetWindows(
             listOf("Verifikasi dengan cara lain", "Verify another way", "Try another way")
         )
@@ -204,7 +223,7 @@ class AutoScreenService : AccessibilityService() {
             return
         }
 
-        // 4. Pop-up konfirmasi nomor: klik Ya / OK saja, jangan ganti nomor di sini
+        // 5. Pop-up konfirmasi nomor: klik Ya / OK saja, jangan ganti nomor di sini
         val isConfirmPopup = hasTextInTargetWindows(
             listOf(
                 "Apakah ini nomor yang benar",
@@ -226,7 +245,7 @@ class AutoScreenService : AccessibilityService() {
             }
         }
 
-        // 5. Layar pembuka WhatsApp ("Setuju dan lanjutkan")
+        // 6. Layar pembuka WhatsApp ("Setuju dan lanjutkan")
         val isPhoneScreenTitle = hasTextInTargetWindows(listOf("Masukkan nomor telepon", "Enter your phone number"))
         if (!isPhoneScreenTitle) {
             val enterBtn = findNodeInTargetWindows(
@@ -241,7 +260,7 @@ class AutoScreenService : AccessibilityService() {
             }
         }
 
-        // 6. Kotak memasukkan nomor telepon: ganti nomor/skip hanya terjadi di sini
+        // 7. Kotak memasukkan nomor telepon: ganti nomor/skip hanya terjadi di sini
         if (isPhoneScreenTitle) {
             var phoneEditText: AccessibilityNodeInfo? = null
             for (r in appRoots) {
