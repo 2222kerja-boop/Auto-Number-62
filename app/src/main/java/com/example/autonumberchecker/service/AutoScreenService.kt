@@ -23,8 +23,8 @@ class AutoScreenService : AccessibilityService() {
         var instance: AutoScreenService? = null
             private set
 
-        private const val WHATSAPP_PKG = "com.whatsapp"
-        private val TARGET_PACKAGES = setOf("com.whatsapp")
+        private const val WA_REGULAR_PKG = "com.whatsapp"
+        private val TARGET_PACKAGES = setOf("com.whatsapp", "com.whatsapp.w4b")
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -94,7 +94,8 @@ class AutoScreenService : AccessibilityService() {
         if (now - lastLaunchAttemptMs < 1800L) return
         lastLaunchAttemptMs = now
 
-        val intent = packageManager.getLaunchIntentForPackage(WHATSAPP_PKG)
+        val intent = packageManager.getLaunchIntentForPackage(WA_REGULAR_PKG)
+            ?: packageManager.getLaunchIntentForPackage("com.whatsapp.w4b")
         if (intent != null) {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             startActivity(intent)
@@ -138,7 +139,6 @@ class AutoScreenService : AccessibilityService() {
         if (!NumberQueueManager.state.value.isRunning) return
         if (isActionLocked.get()) return
 
-        // Jika berada di home screen / di luar WhatsApp saat berjalan, buka WhatsApp kembali
         if (!isUserInsideTargetApp()) {
             NumberQueueManager.updateStatusMessage("Membuka WhatsApp...")
             executeLockedAction(250L) {
@@ -150,29 +150,7 @@ class AutoScreenService : AccessibilityService() {
         val appRoots = getTargetAppRoots()
         if (appRoots.isEmpty()) return
 
-        // 1. Jika ada pesan "baru-baru ini / Harap tunggu sebelum meminta kode", klik "Nomor telepon salah?"
-        val hasRecentAttemptNotice = hasTextInTargetWindows(
-            listOf(
-                "baru-baru ini",
-                "Harap tunggu sebelum meminta kode",
-                "mencoba mendaftarkan"
-            )
-        )
-        if (hasRecentAttemptNotice) {
-            val wrongNumberBtn = findNodeInTargetWindows(
-                listOf("Nomor telepon salah?", "Nomor salah?", "Wrong number?")
-            )
-            if (wrongNumberBtn != null) {
-                val actionDelay = NumberQueueManager.state.value.actionDelayMillis.coerceIn(150L, 1000L)
-                executeLockedAction(actionDelay) {
-                    NumberQueueManager.updateStatusMessage("Klik Nomor telepon salah?...")
-                    clickNodeOrTap(wrongNumberBtn)
-                }
-                return
-            }
-        }
-
-        // 2. Layar "Login tidak tersedia untuk saat ini" -> tekan kembali / back
+        // 1. Layar "Login tidak tersedia untuk saat ini" -> tekan kembali / back
         val isLoginUnavailable = hasTextInTargetWindows(
             listOf(
                 "Login tidak tersedia untuk saat ini",
@@ -185,6 +163,27 @@ class AutoScreenService : AccessibilityService() {
             executeLockedAction(actionDelay) {
                 NumberQueueManager.updateStatusMessage("Login diblokir, kembali...")
                 performGlobalAction(GLOBAL_ACTION_BACK)
+            }
+            return
+        }
+
+        // 2. Pesan batas percobaan baru-baru ini -> klik "Nomor telepon salah?" / "Nomor salah?" agar kembali ke input nomor
+        val hasRecentAttemptNotice = hasTextInTargetWindows(
+            listOf(
+                "mencoba mendaftarkan",
+                "harap tunggu sebelum meminta kode",
+                "tidak bisa mengirim sms berisi kode karena anda baru-baru ini mendaftarkan",
+                "baru-baru ini mendaftarkan"
+            )
+        )
+        val wrongPhoneNode = findNodeInTargetWindows(
+            listOf("Nomor telepon salah?", "Nomor telepon salah", "Nomor salah?", "Nomor salah")
+        )
+        if (hasRecentAttemptNotice && wrongPhoneNode != null) {
+            val actionDelay = NumberQueueManager.state.value.actionDelayMillis.coerceIn(150L, 1000L)
+            executeLockedAction(actionDelay) {
+                NumberQueueManager.updateStatusMessage("Klik Nomor telepon salah?...")
+                clickNodeOrTap(wrongPhoneNode)
             }
             return
         }
