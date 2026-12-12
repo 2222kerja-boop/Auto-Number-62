@@ -150,24 +150,27 @@ class AutoScreenService : AccessibilityService() {
         val appRoots = getTargetAppRoots()
         if (appRoots.isEmpty()) return
 
-        // 1. Jika muncul pesan "Anda mencoba mendaftarkan ... baru-baru ini. Harap tunggu sebelum meminta kode..." -> klik "Nomor telepon salah?"
-        val hasRecentAttemptWaitMsg = hasTextInTargetWindows(
+        // 1. Jika ada pesan "Anda mencoba mendaftarkan ... baru-baru ini. Harap tunggu sebelum meminta kode...",
+        // klik "Nomor telepon salah?" agar kembali ke layar input nomor telepon
+        val hasRecentAttemptNotice = hasTextInTargetWindows(
             listOf(
-                "baru-baru ini. Harap tunggu sebelum meminta kode",
-                "mendaftarkan",
-                "Harap tunggu sebelum meminta kode melalui SMS atau panggilan telepon"
+                "baru-baru ini",
+                "Harap tunggu sebelum meminta kode",
+                "mencoba mendaftarkan"
             )
         )
-        val wrongPhoneBtn = findNodeInTargetWindows(
-            listOf("Nomor telepon salah?", "Nomor telepon salah", "Nomor salah?", "Wrong number?", "Wrong phone number?")
-        )
-        if (hasRecentAttemptWaitMsg && wrongPhoneBtn != null) {
-            val actionDelay = NumberQueueManager.state.value.actionDelayMillis.coerceIn(150L, 1000L)
-            executeLockedAction(actionDelay) {
-                NumberQueueManager.updateStatusMessage("Klik nomor telepon salah...")
-                clickNodeOrTap(wrongPhoneBtn)
+        if (hasRecentAttemptNotice) {
+            val wrongNumberBtn = findNodeInTargetWindows(
+                listOf("Nomor telepon salah?", "Nomor salah?", "Wrong number?")
+            )
+            if (wrongNumberBtn != null) {
+                val actionDelay = NumberQueueManager.state.value.actionDelayMillis.coerceIn(150L, 1000L)
+                executeLockedAction(actionDelay) {
+                    NumberQueueManager.updateStatusMessage("Klik Nomor telepon salah?...")
+                    clickNodeOrTap(wrongNumberBtn)
+                }
+                return
             }
-            return
         }
 
         // 2. Layar "Login tidak tersedia untuk saat ini" -> tekan kembali / back
