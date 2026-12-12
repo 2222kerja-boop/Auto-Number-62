@@ -23,8 +23,8 @@ class AutoScreenService : AccessibilityService() {
         var instance: AutoScreenService? = null
             private set
 
-        private const val WA_BUSINESS_PKG = "com.whatsapp.w4b"
-        private val TARGET_PACKAGES = setOf("com.whatsapp.w4b", "com.whatsapp")
+        private const val WHATSAPP_PKG = "com.whatsapp"
+        private val TARGET_PACKAGES = setOf("com.whatsapp")
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -89,13 +89,12 @@ class AutoScreenService : AccessibilityService() {
         return windows.any { it.root?.packageName?.toString() in TARGET_PACKAGES }
     }
 
-    private fun openWhatsAppBusinessIfNeeded() {
+    private fun openWhatsAppIfNeeded() {
         val now = System.currentTimeMillis()
         if (now - lastLaunchAttemptMs < 1800L) return
         lastLaunchAttemptMs = now
 
-        val intent = packageManager.getLaunchIntentForPackage(WA_BUSINESS_PKG)
-            ?: packageManager.getLaunchIntentForPackage("com.whatsapp")
+        val intent = packageManager.getLaunchIntentForPackage(WHATSAPP_PKG)
         if (intent != null) {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             startActivity(intent)
@@ -139,10 +138,11 @@ class AutoScreenService : AccessibilityService() {
         if (!NumberQueueManager.state.value.isRunning) return
         if (isActionLocked.get()) return
 
+        // Jika berada di home screen / di luar WhatsApp saat berjalan, buka WhatsApp kembali
         if (!isUserInsideTargetApp()) {
-            NumberQueueManager.updateStatusMessage("Membuka WA Business...")
+            NumberQueueManager.updateStatusMessage("Membuka WhatsApp...")
             executeLockedAction(250L) {
-                openWhatsAppBusinessIfNeeded()
+                openWhatsAppIfNeeded()
             }
             return
         }
@@ -150,8 +150,7 @@ class AutoScreenService : AccessibilityService() {
         val appRoots = getTargetAppRoots()
         if (appRoots.isEmpty()) return
 
-        // 1. Jika ada pesan "Anda mencoba mendaftarkan ... baru-baru ini. Harap tunggu sebelum meminta kode...",
-        // klik "Nomor telepon salah?" agar kembali ke layar input nomor telepon
+        // 1. Jika ada pesan "baru-baru ini / Harap tunggu sebelum meminta kode", klik "Nomor telepon salah?"
         val hasRecentAttemptNotice = hasTextInTargetWindows(
             listOf(
                 "baru-baru ini",
