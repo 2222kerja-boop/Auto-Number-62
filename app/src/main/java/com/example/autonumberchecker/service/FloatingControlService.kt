@@ -62,7 +62,7 @@ class FloatingControlService : Service() {
         val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, channelId)
                 .setContentTitle("AutoNumber AI +62 Aktif")
-                .setContentText("Deteksi aktif saat di dalam WhatsApp")
+                .setContentText("Sinkron dengan WA Business")
                 .setSmallIcon(android.R.drawable.ic_media_play)
                 .build()
         } else {
@@ -227,8 +227,9 @@ class FloatingControlService : Service() {
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 clipboard.setPrimaryClip(ClipData.newPlainText("gboard_phone_number", selectedOrNext.cleanNumber))
             }
-            NumberQueueManager.setRunning(true, "Buka WA untuk mulai...")
+            NumberQueueManager.setRunning(true, "Buka WA Business...")
             service.startAutomationCycle()
+            service.openWaBusiness()
         }
     }
 
