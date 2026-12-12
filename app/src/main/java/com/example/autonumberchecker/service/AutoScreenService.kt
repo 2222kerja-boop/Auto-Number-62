@@ -151,7 +151,47 @@ class AutoScreenService : AccessibilityService() {
         val appRoots = getTargetAppRoots()
         if (appRoots.isEmpty()) return
 
-        // 1. Jika ada "Verifikasi dengan cara lain", klik (tidak ganti nomor)
+        // 1. Layar "Login tidak tersedia untuk saat ini" -> tekan kembali / back
+        val isLoginUnavailable = hasTextInTargetWindows(
+            listOf(
+                "Login tidak tersedia untuk saat ini",
+                "Login tidak tersedia",
+                "tidak bisa memasukkan Anda saat ini"
+            )
+        )
+        if (isLoginUnavailable) {
+            val actionDelay = NumberQueueManager.state.value.actionDelayMillis.coerceIn(150L, 1000L)
+            executeLockedAction(actionDelay) {
+                NumberQueueManager.updateStatusMessage("Login diblokir, kembali...")
+                performGlobalAction(GLOBAL_ACTION_BACK)
+            }
+            return
+        }
+
+        // 2. Pilihan "Terima SMS" dan tombol "Lanjut"
+        val smsOptionNode = findNodeInTargetWindows(listOf("Terima SMS", "Receive SMS"))
+        val isChooseMethodSheet = smsOptionNode != null ||
+                hasTextInTargetWindows(listOf("Pilih cara memverifikasi", "Choose a way to verify"))
+        if (isChooseMethodSheet) {
+            val actionDelay = NumberQueueManager.state.value.actionDelayMillis.coerceIn(150L, 1000L)
+            executeLockedAction(actionDelay) {
+                val freshSmsNode = findNodeInTargetWindows(listOf("Terima SMS", "Receive SMS"))
+                if (freshSmsNode != null) {
+                    NumberQueueManager.updateStatusMessage("Klik Terima SMS...")
+                    clickNodeOrTap(freshSmsNode)
+                    delay(250L)
+                }
+                val lanjutBtn = findNodeInTargetWindows(listOf("Lanjut", "Continue", "Next"), exactMatch = true)
+                    ?: findNodeInTargetWindows(listOf("Lanjut", "Continue", "Next"))
+                if (lanjutBtn != null) {
+                    NumberQueueManager.updateStatusMessage("Klik Lanjut...")
+                    clickNodeOrTap(lanjutBtn)
+                }
+            }
+            return
+        }
+
+        // 3. Tombol "Verifikasi dengan cara lain"
         val verifyAnotherWayBtn = findNodeInTargetWindows(
             listOf("Verifikasi dengan cara lain", "Verify another way", "Try another way")
         )
@@ -164,7 +204,7 @@ class AutoScreenService : AccessibilityService() {
             return
         }
 
-        // 2. Pop-up konfirmasi nomor: klik Ya / OK saja, JANGAN ganti nomor di sini
+        // 4. Pop-up konfirmasi nomor: klik Ya / OK saja, jangan ganti nomor di sini
         val isConfirmPopup = hasTextInTargetWindows(
             listOf(
                 "Apakah ini nomor yang benar",
@@ -186,7 +226,7 @@ class AutoScreenService : AccessibilityService() {
             }
         }
 
-        // 3. Layar pembuka WhatsApp ("Setuju dan lanjutkan")
+        // 5. Layar pembuka WhatsApp ("Setuju dan lanjutkan")
         val isPhoneScreenTitle = hasTextInTargetWindows(listOf("Masukkan nomor telepon", "Enter your phone number"))
         if (!isPhoneScreenTitle) {
             val enterBtn = findNodeInTargetWindows(
@@ -201,7 +241,7 @@ class AutoScreenService : AccessibilityService() {
             }
         }
 
-        // 4. Kotak memasukkan nomor telepon: ganti nomor/skip HANYA terjadi di sini
+        // 6. Kotak memasukkan nomor telepon: ganti nomor/skip hanya terjadi di sini
         if (isPhoneScreenTitle) {
             var phoneEditText: AccessibilityNodeInfo? = null
             for (r in appRoots) {
@@ -214,8 +254,6 @@ class AutoScreenService : AccessibilityService() {
             if (phoneEditText != null && nextBtn != null) {
                 val actionDelay = NumberQueueManager.state.value.actionDelayMillis
                 executeLockedAction(150L) {
-                    // Jika sebelumnya sudah memproses satu nomor dan kini kembali ke kotak input nomor,
-                    // tandai nomor sebelumnya sebagai SKIPPED lalu pindah ke nomor berikutnya
                     if (lastProcessedNumber != null) {
                         NumberQueueManager.markCurrentAs(NumberStatus.SKIPPED, "Ganti nomor")
                         lastProcessedNumber = null
