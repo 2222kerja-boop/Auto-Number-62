@@ -201,10 +201,10 @@ class FloatingControlService : Service() {
         windowManager.addView(overlayView, params)
     }
 
-    private fun openWhatsAppBusiness() {
+    fun openWhatsAppBusiness() {
         val launchIntent = packageManager.getLaunchIntentForPackage("com.whatsapp.w4b")
         if (launchIntent != null) {
-            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             startActivity(launchIntent)
         } else {
             Toast.makeText(this, "WA Business tidak terpasang", Toast.LENGTH_SHORT).show()
