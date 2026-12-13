@@ -144,21 +144,23 @@ object NumberQueueManager {
         _state.update { it.copy(statusMessage = message) }
     }
 
-    fun acquireNextPending(): PhoneItem? {
+    /**
+     * Mengambil nomor berurutan maju mulai dari currentIndex ke depan.
+     * Tidak melompat balik ke indeks sebelum currentIndex.
+     */
+    fun acquireNextSequential(): PhoneItem? {
         val currentList = _state.value.items
         if (currentList.isEmpty()) return null
 
-        val preferredIdx = _state.value.currentIndex
-        val nextIndex = if (preferredIdx in currentList.indices &&
-            currentList[preferredIdx].status != NumberStatus.VERIFIED &&
-            currentList[preferredIdx].status != NumberStatus.SKIPPED
-        ) {
-            preferredIdx
+        val startIdx = if (_state.value.currentIndex in currentList.indices) {
+            _state.value.currentIndex
         } else {
-            currentList.indexOfFirst { it.status == NumberStatus.PENDING }
+            0
         }
 
-        if (nextIndex == -1) return null
+        val nextIndex = (startIdx until currentList.size).firstOrNull { idx ->
+            currentList[idx].status != NumberStatus.VERIFIED
+        } ?: return null
 
         val updatedList = currentList.toMutableList()
         val target = updatedList[nextIndex].copy(status = NumberStatus.PROCESSING)
@@ -174,6 +176,10 @@ object NumberQueueManager {
         return target
     }
 
+    /**
+     * Menandai nomor aktif saat ini lalu menggeser currentIndex ke nomor berikutnya (+1)
+     * secara berurutan ke depan (tidak kembali ke indeks awal).
+     */
     fun markCurrentAs(status: NumberStatus, message: String) {
         val currentState = _state.value
         val currentList = currentState.items
@@ -188,8 +194,11 @@ object NumberQueueManager {
         val updatedList = currentList.toMutableList()
         updatedList[targetIdx] = updatedList[targetIdx].copy(status = status)
 
-        val nextPendingIdx = updatedList.indexOfFirst { it.status == NumberStatus.PENDING }
-        val nextIndex = if (nextPendingIdx != -1) nextPendingIdx else targetIdx
+        val nextSequentialIdx = ((targetIdx + 1) until updatedList.size).firstOrNull { idx ->
+            updatedList[idx].status != NumberStatus.VERIFIED
+        }
+
+        val nextIndex = nextSequentialIdx ?: targetIdx
 
         _state.update {
             it.copy(
