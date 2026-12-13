@@ -1,13 +1,16 @@
 package com.example.autonumberchecker
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.TextUtils
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -19,242 +22,416 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.autonumberchecker.data.AutomationState
+import androidx.core.content.ContextCompat
 import com.example.autonumberchecker.data.NumberQueueManager
 import com.example.autonumberchecker.data.NumberStatus
 import com.example.autonumberchecker.data.PhoneItem
 import com.example.autonumberchecker.service.AutoScreenService
 import com.example.autonumberchecker.service.FloatingControlService
-
-private enum class QueueFilterTab {
-    ALL, OTP_FOUND, SKIPPED
-}
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    background = Color(0xFF0A111A),
+                    surface = Color(0xFF121C29),
+                    primary = Color(0xFF38E8FF)
+                )
+            ) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
-                    color = Color(0xFF08111A)
+                    color = Color(0xFF0A111A)
                 ) {
-                    MainAutomationScreen()
+                    AutoNumberDashboardScreen()
                 }
             }
         }
     }
 }
 
+private enum class FilterTab(val label: String) {
+    ALL("Semua"),
+    VERIFIED("OTP Muncul"),
+    SKIPPED("Skip")
+}
+
 @Composable
-fun MainAutomationScreen() {
+fun AutoNumberDashboardScreen() {
     val context = LocalContext.current
     val state by NumberQueueManager.state.collectAsState()
-    var selectedTab by remember { mutableStateOf(QueueFilterTab.ALL) }
-    var searchExpanded by remember { mutableStateOf(false) }
+    val coroutineScope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+
+    var selectedTab by remember { mutableStateOf(FilterTab.ALL) }
+    var searchQuery by remember { mutableStateOf("") }
     var showPasteDialog by remember { mutableStateOf(false) }
     var pasteInputText by remember { mutableStateOf("") }
 
-    val txtPickerLauncher = rememberLauncherForActivityResult(
+    val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
             NumberQueueManager.loadFromTxtUri(context, uri)
+            searchQuery = ""
         }
     }
 
-    val filteredEntries = remember(state.items, selectedTab, state.searchQuery) {
-        val q = state.searchQuery.trim()
-        state.items.mapIndexedNotNull { originalIndex, item ->
-            val matchFilter = when (selectedTab) {
-                QueueFilterTab.ALL -> true
-                QueueFilterTab.OTP_FOUND -> item.status == NumberStatus.VERIFIED
-                QueueFilterTab.SKIPPED -> item.status == NumberStatus.SKIPPED
-            }
-            val matchQuery = q.isEmpty() ||
-                item.cleanNumber.contains(q, ignoreCase = true) ||
-                item.rawNumber.contains(q, ignoreCase = true) ||
-                item.fullIndonesiaNumber.contains(q, ignoreCase = true)
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { }
 
-            if (matchFilter && matchQuery) originalIndex to item else null
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    // Filter berdasarkan tab & pencarian nomor (contoh: "55888") atau urutan (contoh: "#30001" / "30001")
+    val filteredItems = remember(state.items, selectedTab, searchQuery) {
+        val trimmed = searchQuery.trim()
+        val isOrderSearch = trimmed.startsWith("#")
+        val cleanQuery = trimmed.removePrefix("#").replace(Regex("[^0-9]"), "")
+
+        state.items.mapIndexedNotNull { index, item ->
+            val tabMatches = when (selectedTab) {
+                FilterTab.ALL -> true
+                FilterTab.VERIFIED -> item.status == NumberStatus.VERIFIED
+                FilterTab.SKIPPED -> item.status == NumberStatus.SKIPPED
+            }
+            if (!tabMatches) return@mapIndexedNotNull null
+
+            if (cleanQuery.isEmpty()) {
+                Pair(index, item)
+            } else {
+                val orderNumberStr = (index + 1).toString()
+                val matchesOrder = orderNumberStr == cleanQuery || (!isOrderSearch && orderNumberStr.contains(cleanQuery))
+                val matchesPhone = !isOrderSearch && (
+                    item.cleanNumber.contains(cleanQuery) ||
+                    item.fullIndonesiaNumber.replace("+", "").contains(cleanQuery)
+                )
+                if (matchesOrder || matchesPhone) Pair(index, item) else null
+            }
         }
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(14.dp)
+            .statusBarsPadding()
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Header
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+        // Header Utama
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xFF111B28),
+            border = BorderStroke(1.dp, Color(0xFF1F3147)),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Column {
-                Text(
-                    text = "AutoNumber AI +62",
-                    color = Color.White,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = "Web Manager • Prioritas SMS",
-                    color = Color(0xFF38E8FF),
-                    fontSize = 12.sp
-                )
-            }
-
-            IconButton(
-                onClick = { NumberQueueManager.resetAllToPending() },
-                modifier = Modifier.background(Color(0xFF132232), RoundedCornerShape(10.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Icon(
-                    imageVector = Icons.Default.Refresh,
-                    contentDescription = "Reset Antrean",
-                    tint = Color(0xFF38E8FF)
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF192B3E)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SmartToy,
+                            contentDescription = null,
+                            tint = Color(0xFF38E8FF),
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column {
+                        Text(
+                            text = "AutoNumber AI +62",
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Web Manager • Prioritas SMS",
+                            color = Color(0xFF38E8FF),
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = { NumberQueueManager.resetAllToPending() },
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF192B3E))
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = "Reset",
+                        tint = Color(0xFF38E8FF),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
         }
-
-        Spacer(modifier = Modifier.height(12.dp))
 
         // Statistik 4 Kartu
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            StatBoxCard("Total", state.totalCount.toString(), Color(0xFF38E8FF), Modifier.weight(1f))
-            StatBoxCard("OTP Muncul", state.verifiedCount.toString(), Color(0xFF00E676), Modifier.weight(1f))
-            StatBoxCard("Skip", state.skippedCount.toString(), Color(0xFFFF5252), Modifier.weight(1f))
-            StatBoxCard("Sisa", state.pendingCount.toString(), Color(0xFF80D8FF), Modifier.weight(1f))
+            StatCard(
+                title = "Total",
+                value = state.totalCount.toString(),
+                valueColor = Color(0xFF38E8FF),
+                modifier = Modifier.weight(1f)
+            )
+            StatCard(
+                title = "OTP Muncul",
+                value = state.verifiedCount.toString(),
+                valueColor = Color(0xFF2EE59D),
+                modifier = Modifier.weight(1f)
+            )
+            StatCard(
+                title = "Skip",
+                value = state.skippedCount.toString(),
+                valueColor = Color(0xFFFF5252),
+                modifier = Modifier.weight(1f)
+            )
+            StatCard(
+                title = "Sisa",
+                value = state.pendingCount.toString(),
+                valueColor = Color(0xFFFFB74D),
+                modifier = Modifier.weight(1f)
+            )
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // Kartu Nomor Aktif & Kontrol
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, Color(0xFF1E3246)),
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF0D1926))
+        // Kartu Nomor Aktif & Kontrol Cepat
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xFF111B28),
+            border = BorderStroke(1.dp, Color(0xFF1F3147)),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                val activeDisplayIdx = if (state.currentIndex >= 0) state.currentIndex + 1 else 0
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val currentPos = if (state.currentIndex >= 0) state.currentIndex + 1 else 0
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = Color(0xFF132D3E)
+                    ) {
+                        Text(
+                            text = "Antrean: $currentPos / ${state.totalCount}",
+                            color = Color(0xFF38E8FF),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
                     Text(
-                        text = "Antrean: $activeDisplayIdx / ${state.totalCount}",
-                        color = Color(0xFF38E8FF),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = state.statusMessage,
+                        text = "Timer OTP: ${state.otpTimeoutSeconds}d",
                         color = Color(0xFFFFB74D),
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                // Kotak Display Nomor Aktif
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xFF0A111A),
+                    border = BorderStroke(1.dp, Color(0xFF1F3147)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = state.currentItem?.fullIndonesiaNumber ?: "+62 -",
-                        color = Color.White,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    OutlinedButton(
-                        onClick = {
-                            val num = state.currentItem?.cleanNumber ?: return@OutlinedButton
-                            copyToClipboard(context, num)
-                            Toast.makeText(context, "Disalin: $num", Toast.LENGTH_SHORT).show()
-                        },
-                        shape = RoundedCornerShape(8.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("Salin", color = Color.White, fontSize = 12.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "+62",
+                                color = Color(0xFF38E8FF),
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = state.currentItem?.cleanNumber ?: "-",
+                                color = Color.White,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                val num = state.currentItem?.cleanNumber ?: return@OutlinedButton
+                                copyToClipboard(context, num)
+                                Toast.makeText(context, "Disalin: $num", Toast.LENGTH_SHORT).show()
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, Color(0xFF38E8FF)),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Text("Salin", color = Color(0xFF38E8FF), fontSize = 12.sp)
+                        }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
-
+                // 3 Tombol Aksi Utama
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Button(
                         onClick = {
-                            startFloatingAndLaunchWhatsApp(context, state)
+                            if (!Settings.canDrawOverlays(context)) {
+                                Toast.makeText(context, "Izinkan tampil di atas aplikasi lain", Toast.LENGTH_LONG).show()
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        Uri.parse("package:${context.packageName}")
+                                    )
+                                )
+                                return@Button
+                            }
+                            if (!isAccessibilityServiceEnabled(context)) {
+                                Toast.makeText(context, "Aktifkan Layanan Aksesibilitas AutoNumber AI", Toast.LENGTH_LONG).show()
+                                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                return@Button
+                            }
+                            state.currentItem?.let { copyToClipboard(context, it.cleanNumber) }
+                            val overlayIntent = Intent(context, FloatingControlService::class.java)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                context.startForegroundService(overlayIntent)
+                            } else {
+                                context.startService(overlayIntent)
+                            }
                         },
-                        modifier = Modifier.weight(1.2f),
+                        shape = RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF38E8FF)),
-                        shape = RoundedCornerShape(10.dp)
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Text("▶ Salin & Cek", color = Color(0xFF05131D), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text(
+                            text = "▶ Salin & Cek",
+                            color = Color(0xFF06131D),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
                     }
 
                     Button(
                         onClick = {
                             NumberQueueManager.markCurrentAs(NumberStatus.VERIFIED, "OTP Muncul")
                         },
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00C853)),
-                        shape = RoundedCornerShape(10.dp)
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22C55E)),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Text("✓ OTP", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text(
+                            text = "✓ OTP Muncul",
+                            color = Color(0xFF04140A),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
                     }
 
                     Button(
                         onClick = {
                             NumberQueueManager.markCurrentAs(NumberStatus.SKIPPED, "Skip Manual")
                         },
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3B1820)),
-                        shape = RoundedCornerShape(10.dp)
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3B1822)),
+                        border = BorderStroke(1.dp, Color(0xFF7F1D1D)),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Text("✕ Skip", color = Color(0xFFFF8A80), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text(
+                            text = "✕ Skip / Cooldown",
+                            color = Color(0xFFFF6B6B),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
                     }
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
-
-        // Tombol Upload .TXT & Tempel Nomor
+        // Baris Upload .TXT & Tempel Nomor
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             OutlinedButton(
-                onClick = { txtPickerLauncher.launch(arrayOf("text/plain", "*/*")) },
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(10.dp)
+                onClick = { filePickerLauncher.launch(arrayOf("text/plain", "*/*")) },
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.outlinedButtonColors(containerColor = Color(0xFF111B28)),
+                border = BorderStroke(1.dp, Color(0xFF1F3147)),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(42.dp)
             ) {
-                Text("Upload .TXT", color = Color.White, fontSize = 12.sp)
+                Icon(
+                    imageVector = Icons.Default.FolderOpen,
+                    contentDescription = null,
+                    tint = Color(0xFFFFCA28),
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Upload .TXT", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             }
 
             OutlinedButton(
@@ -262,115 +439,176 @@ fun MainAutomationScreen() {
                     pasteInputText = ""
                     showPasteDialog = true
                 },
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(10.dp)
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.outlinedButtonColors(containerColor = Color(0xFF111B28)),
+                border = BorderStroke(1.dp, Color(0xFF1F3147)),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(42.dp)
             ) {
-                Text("Tempel Nomor", color = Color.White, fontSize = 12.sp)
+                Icon(
+                    imageVector = Icons.Default.ContentPaste,
+                    contentDescription = null,
+                    tint = Color(0xFFB0BEC5),
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Tempel Nomor", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
-
-        // Baris Filter: Semua | OTP Muncul | Skip | Cari (di samping Skip)
+        // Baris Filter Tab + KOTAK CARI NOMOR / URUTAN DI SAMPING SKIP
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            FilterChip(
-                selected = selectedTab == QueueFilterTab.ALL,
-                onClick = { selectedTab = QueueFilterTab.ALL },
-                label = { Text("Semua", fontSize = 11.sp) }
-            )
-            FilterChip(
-                selected = selectedTab == QueueFilterTab.OTP_FOUND,
-                onClick = { selectedTab = QueueFilterTab.OTP_FOUND },
-                label = { Text("OTP Muncul", fontSize = 11.sp) }
-            )
-            FilterChip(
-                selected = selectedTab == QueueFilterTab.SKIPPED,
-                onClick = { selectedTab = QueueFilterTab.SKIPPED },
-                label = { Text("Skip", fontSize = 11.sp) }
-            )
-
-            // Tombol Cari Nomor tepat di samping Skip
-            OutlinedButton(
-                onClick = {
-                    searchExpanded = !searchExpanded
-                    if (!searchExpanded) {
-                        NumberQueueManager.updateSearchQuery("")
+            FilterTab.entries.forEach { tab ->
+                val isSelected = selectedTab == tab
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isSelected) Color(0xFF283548) else Color(0xFF111B28),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isSelected) Color(0xFF38E8FF) else Color(0xFF1F3147)
+                    ),
+                    modifier = Modifier
+                        .height(34.dp)
+                        .clickable { selectedTab = tab }
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(horizontal = 10.dp)
+                    ) {
+                        Text(
+                            text = tab.label,
+                            color = if (isSelected) Color.White else Color(0xFF90A4AE),
+                            fontSize = 11.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1
+                        )
                     }
-                },
+                }
+            }
+
+            // Kolom Cari Nomor (contoh: 55888) atau Urutan (contoh: #30001) di samping Skip
+            Surface(
                 shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                color = Color(0xFF111B28),
                 border = BorderStroke(
                     1.dp,
-                    if (state.searchQuery.isNotEmpty() || searchExpanded) Color(0xFF38E8FF) else Color(0xFF37474F)
-                )
+                    if (searchQuery.isNotEmpty()) Color(0xFF38E8FF) else Color(0xFF1F3147)
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(34.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Default.Search,
-                    contentDescription = "Cari Nomor",
-                    tint = Color(0xFF38E8FF),
-                    modifier = Modifier.size(15.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("Cari", color = Color.White, fontSize = 11.sp, maxLines = 1)
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = "Cari",
+                        tint = Color(0xFF38E8FF),
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (searchQuery.isEmpty()) {
+                            Text(
+                                text = "Cari 55888 / #30001",
+                                color = Color(0xFF607D8B),
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        BasicTextField(
+                            value = searchQuery,
+                            onValueChange = { newValue ->
+                                searchQuery = newValue
+                                coroutineScope.launch {
+                                    listState.scrollToItem(0)
+                                }
+                            },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                color = Color.White,
+                                fontSize = 12.sp
+                            ),
+                            cursorBrush = SolidColor(Color(0xFF38E8FF)),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (searchQuery.isNotEmpty()) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Hapus pencarian",
+                            tint = Color(0xFF90A4AE),
+                            modifier = Modifier
+                                .size(15.dp)
+                                .clickable { searchQuery = "" }
+                        )
+                    }
+                }
             }
         }
 
-        // Kotak Input Pencarian Nomor (misal: 55888)
-        if (searchExpanded || state.searchQuery.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(8.dp))
-            OutlinedTextField(
-                value = state.searchQuery,
-                onValueChange = { NumberQueueManager.updateSearchQuery(it) },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                placeholder = { Text("Cari nomor (contoh: 55888)...", fontSize = 13.sp) },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Default.Search,
-                        contentDescription = null,
-                        tint = Color(0xFF38E8FF)
-                    )
-                },
-                trailingIcon = {
-                    if (state.searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { NumberQueueManager.updateSearchQuery("") }) {
-                            Icon(
-                                imageVector = Icons.Default.Clear,
-                                contentDescription = "Hapus pencarian"
-                            )
-                        }
-                    }
-                },
-                shape = RoundedCornerShape(12.dp)
-            )
+        // Info hasil pencarian bila sedang mencari
+        if (searchQuery.isNotBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Hasil pencarian \"${searchQuery.trim()}\": ${filteredItems.size} nomor",
+                    color = Color(0xFF38E8FF),
+                    fontSize = 11.sp
+                )
+                Text(
+                    text = "Reset Cari",
+                    color = Color(0xFFFFB74D),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable { searchQuery = "" }
+                )
+            }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
-
-        // Daftar Antrean Nomor
+        // Daftar Nomor Antrean
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(bottom = 16.dp)
         ) {
-            itemsIndexed(filteredEntries, key = { _, pair -> pair.second.id }) { _, (originalIndex, item) ->
-                val isSelected = originalIndex == state.currentIndex
-                NumberQueueItemCard(
+            itemsIndexed(
+                items = filteredItems,
+                key = { _, pair -> pair.first }
+            ) { _, (originalIndex, item) ->
+                val isCurrent = originalIndex == state.currentIndex
+                PhoneQueueRowItem(
                     orderNumber = originalIndex + 1,
                     item = item,
-                    isSelected = isSelected,
+                    isSelected = isCurrent,
                     onClick = {
-                        val chosen = NumberQueueManager.selectNumberAtIndex(originalIndex)
-                        if (chosen != null) {
-                            copyToClipboard(context, chosen.cleanNumber)
+                        val selected = NumberQueueManager.selectNumberAtIndex(originalIndex)
+                        if (selected != null) {
+                            copyToClipboard(context, selected.cleanNumber)
                             Toast.makeText(
                                 context,
-                                "Nomor #${originalIndex + 1} (${chosen.cleanNumber}) dipilih & siap di Gboard",
+                                "Nomor #${originalIndex + 1} (${selected.cleanNumber}) dipilih & siap di Gboard",
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
@@ -380,33 +618,38 @@ fun MainAutomationScreen() {
         }
     }
 
+    // Dialog Tempel Nomor
     if (showPasteDialog) {
         AlertDialog(
             onDismissRequest = { showPasteDialog = false },
-            title = { Text("Tempel Daftar Nomor") },
+            containerColor = Color(0xFF121C29),
+            title = { Text("Tempel Daftar Nomor", color = Color.White) },
             text = {
                 OutlinedTextField(
                     value = pasteInputText,
                     onValueChange = { pasteInputText = it },
+                    placeholder = { Text("Tempel nomor per baris...", color = Color.Gray) },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(160.dp),
-                    placeholder = { Text("Tempel nomor per baris...") }
+                        .height(180.dp)
                 )
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        NumberQueueManager.loadFromRawText(pasteInputText)
+                        if (pasteInputText.isNotBlank()) {
+                            NumberQueueManager.loadFromRawText(pasteInputText)
+                            searchQuery = ""
+                        }
                         showPasteDialog = false
                     }
                 ) {
-                    Text("Muat Nomor")
+                    Text("Simpan", color = Color(0xFF38E8FF), fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showPasteDialog = false }) {
-                    Text("Batal")
+                    Text("Batal", color = Color(0xFF90A4AE))
                 }
             }
         )
@@ -414,48 +657,64 @@ fun MainAutomationScreen() {
 }
 
 @Composable
-private fun StatBoxCard(title: String, value: String, accentColor: Color, modifier: Modifier = Modifier) {
-    Card(
-        modifier = modifier,
+private fun StatCard(
+    title: String,
+    value: String,
+    valueColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
         shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF0E1A26))
+        color = Color(0xFF111B28),
+        border = BorderStroke(1.dp, Color(0xFF1F3147)),
+        modifier = modifier
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 10.dp, horizontal = 6.dp),
+            modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text(text = value, color = accentColor, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-            Text(text = title, color = Color(0xFF90A4AE), fontSize = 11.sp)
+            Text(
+                text = value,
+                color = valueColor,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = title,
+                color = Color(0xFF90A4AE),
+                fontSize = 11.sp,
+                maxLines = 1
+            )
         }
     }
 }
 
 @Composable
-private fun NumberQueueItemCard(
+private fun PhoneQueueRowItem(
     orderNumber: Int,
     item: PhoneItem,
     isSelected: Boolean,
     onClick: () -> Unit
 ) {
-    val (badgeText, badgeColor, badgeBg) = when (item.status) {
-        NumberStatus.PENDING -> Triple("Menunggu", Color(0xFFB0BEC5), Color(0xFF1C2B3A))
-        NumberStatus.PROCESSING -> Triple("Proses...", Color(0xFF38E8FF), Color(0xFF10344A))
-        NumberStatus.VERIFIED -> Triple("OTP", Color(0xFF00E676), Color(0xFF0E3324))
-        NumberStatus.SKIPPED -> Triple("Skip", Color(0xFFFF8A80), Color(0xFF3B1820))
+    val (statusLabel, statusBg, statusTextColor) = when (item.status) {
+        NumberStatus.PENDING -> Triple("Menunggu", Color(0xFF1E293B), Color(0xFF94A3B8))
+        NumberStatus.PROCESSING -> Triple("Proses...", Color(0xFF0E3A4D), Color(0xFF38E8FF))
+        NumberStatus.VERIFIED -> Triple("OTP Muncul", Color(0xFF103824), Color(0xFF2EE59D))
+        NumberStatus.SKIPPED -> Triple("Skip", Color(0xFF3D1922), Color(0xFFFF6B6B))
     }
 
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onClick() },
+    Surface(
         shape = RoundedCornerShape(12.dp),
+        color = if (isSelected) Color(0xFF142738) else Color(0xFF111B28),
         border = BorderStroke(
             width = if (isSelected) 1.5.dp else 1.dp,
-            color = if (isSelected) Color(0xFF38E8FF) else Color(0xFF1E3246)
+            color = if (isSelected) Color(0xFF38E8FF) else Color(0xFF1F3147)
         ),
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF0E1A26))
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onClick() }
     ) {
         Row(
             modifier = Modifier
@@ -466,22 +725,26 @@ private fun NumberQueueItemCard(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "#$orderNumber • ${item.fullIndonesiaNumber}",
+                    text = "#$orderNumber • +62${item.cleanNumber}",
                     color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold
                 )
+                Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = "Asli: ${item.rawNumber}",
                     color = Color(0xFF78909C),
-                    fontSize = 12.sp
+                    fontSize = 11.sp
                 )
             }
 
-            Surface(shape = RoundedCornerShape(8.dp), color = badgeBg) {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = statusBg
+            ) {
                 Text(
-                    text = badgeText,
-                    color = badgeColor,
+                    text = statusLabel,
+                    color = statusTextColor,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
@@ -496,46 +759,19 @@ private fun copyToClipboard(context: Context, text: String) {
     clipboard.setPrimaryClip(ClipData.newPlainText("gboard_phone_number", text))
 }
 
-private fun startFloatingAndLaunchWhatsApp(context: Context, state: AutomationState) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
-        val intent = Intent(
-            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-            Uri.parse("package:${context.packageName}")
-        )
-        context.startActivity(intent)
-        return
+private fun isAccessibilityServiceEnabled(context: Context): Boolean {
+    val expectedComponentName = "${context.packageName}/${AutoScreenService::class.java.canonicalName}"
+    val enabledServicesSetting = Settings.Secure.getString(
+        context.contentResolver,
+        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+    ) ?: return false
+    val colonSplitter = TextUtils.SimpleStringSplitter(':')
+    colonSplitter.setString(enabledServicesSetting)
+    while (colonSplitter.hasNext()) {
+        val componentName = colonSplitter.next()
+        if (componentName.equals(expectedComponentName, ignoreCase = true)) {
+            return true
+        }
     }
-
-    val overlayIntent = Intent(context, FloatingControlService::class.java)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        context.startForegroundService(overlayIntent)
-    } else {
-        context.startService(overlayIntent)
-    }
-
-    val service = AutoScreenService.instance
-    if (service == null) {
-        Toast.makeText(
-            context,
-            "Aktifkan layanan Aksesibilitas AutoNumber AI +62 terlebih dahulu!",
-            Toast.LENGTH_LONG
-        ).show()
-        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        return
-    }
-
-    val currentItem = state.currentItem
-    if (currentItem != null) {
-        copyToClipboard(context, currentItem.cleanNumber)
-    }
-
-    NumberQueueManager.setRunning(true, "Membuka WhatsApp...")
-    service.startAutomationCycle()
-
-    val waIntent = context.packageManager.getLaunchIntentForPackage("com.whatsapp")
-        ?: context.packageManager.getLaunchIntentForPackage("com.whatsapp.w4b")
-    if (waIntent != null) {
-        waIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(waIntent)
-    }
+    return false
 }
