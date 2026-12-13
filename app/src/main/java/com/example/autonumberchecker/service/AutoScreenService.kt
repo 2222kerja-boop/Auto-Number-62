@@ -29,7 +29,14 @@ class AutoScreenService : AccessibilityService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val isActionLocked = AtomicBoolean(false)
-    private var lastProcessedNumber: PhoneItem? = null
+
+    // Nomor yang sedang aktif dikerjakan saat ini (jangan diganti di luar kotak input nomor)
+    private var activeNumberItem: PhoneItem? = null
+
+    // True hanya setelah nomor aktif diketik & tombol "Berikutnya" ditekan,
+    // menandakan nomor tersebut sudah meninggalkan kotak input dan sedang diproses di layar berikut.
+    private var hasSubmittedActiveNumber = false
+
     private var lastLaunchAttemptMs = 0L
     private var screenPollerJob: Job? = null
 
@@ -47,12 +54,13 @@ class AutoScreenService : AccessibilityService() {
     fun startAutomationCycle() {
         screenPollerJob?.cancel()
         isActionLocked.set(false)
-        lastProcessedNumber = null
+        activeNumberItem = null
+        hasSubmittedActiveNumber = false
 
         screenPollerJob = serviceScope.launch {
             while (isActive && NumberQueueManager.state.value.isRunning) {
                 evaluateScreen()
-                delay(350L)
+                delay(450L)
             }
         }
     }
@@ -139,6 +147,7 @@ class AutoScreenService : AccessibilityService() {
         if (!NumberQueueManager.state.value.isRunning) return
         if (isActionLocked.get()) return
 
+        // Jika di luar WhatsApp, buka WA saja tanpa mengganti nomor aktif
         if (!isUserInsideTargetApp()) {
             NumberQueueManager.updateStatusMessage("Membuka WhatsApp...")
             executeLockedAction(250L) {
@@ -150,7 +159,7 @@ class AutoScreenService : AccessibilityService() {
         val appRoots = getTargetAppRoots()
         if (appRoots.isEmpty()) return
 
-        // 1. Layar "Login tidak tersedia untuk saat ini" -> tekan kembali / back
+        // 1. Layar "Login tidak tersedia untuk saat ini" -> tekan kembali / back (tidak ganti nomor di sini)
         val isLoginUnavailable = hasTextInTargetWindows(
             listOf(
                 "Login tidak tersedia untuk saat ini",
@@ -167,7 +176,7 @@ class AutoScreenService : AccessibilityService() {
             return
         }
 
-        // 2. Pesan batas percobaan baru-baru ini -> klik "Nomor telepon salah?" / "Nomor salah?"
+        // 2. Pesan batas percobaan baru-baru ini -> klik "Nomor telepon salah?" / "Nomor salah?" (tidak ganti nomor di sini)
         val hasRecentAttemptNotice = hasTextInTargetWindows(
             listOf(
                 "mencoba mendaftarkan",
@@ -188,7 +197,7 @@ class AutoScreenService : AccessibilityService() {
             return
         }
 
-        // 3. Pilihan "Terima SMS" dan tombol "Lanjut"
+        // 3. Pilihan "Terima SMS" dan tombol "Lanjut" (tidak ganti nomor di sini)
         val smsOptionNode = findNodeInTargetWindows(listOf("Terima SMS", "Receive SMS"))
         val isChooseMethodSheet = smsOptionNode != null ||
                 hasTextInTargetWindows(listOf("Pilih cara memverifikasi", "Choose a way to verify"))
@@ -211,7 +220,7 @@ class AutoScreenService : AccessibilityService() {
             return
         }
 
-        // 4. Tombol "Verifikasi dengan cara lain"
+        // 4. Tombol "Verifikasi dengan cara lain" (tidak ganti nomor di sini)
         val verifyAnotherWayBtn = findNodeInTargetWindows(
             listOf("Verifikasi dengan cara lain", "Verify another way", "Try another way")
         )
@@ -224,7 +233,7 @@ class AutoScreenService : AccessibilityService() {
             return
         }
 
-        // 5. Pop-up konfirmasi nomor: klik Ya / OK saja, jangan ganti nomor di sini
+        // 5. Pop-up konfirmasi nomor: klik Ya / OK saja (tidak ganti nomor di sini)
         val isConfirmPopup = hasTextInTargetWindows(
             listOf(
                 "Apakah ini nomor yang benar",
@@ -246,7 +255,7 @@ class AutoScreenService : AccessibilityService() {
             }
         }
 
-        // 6. Layar pembuka WhatsApp ("Setuju dan lanjutkan")
+        // 6. Layar pembuka WhatsApp ("Setuju dan lanjutkan") (tidak ganti nomor di sini)
         val isPhoneScreenTitle = hasTextInTargetWindows(listOf("Masukkan nomor telepon", "Enter your phone number"))
         if (!isPhoneScreenTitle) {
             val enterBtn = findNodeInTargetWindows(
@@ -261,7 +270,7 @@ class AutoScreenService : AccessibilityService() {
             }
         }
 
-        // 7. Kotak memasukkan nomor telepon: ganti nomor/skip hanya terjadi di sini
+        // 7. HANYA di kotak memasukkan nomor telepon: kelola & ganti nomor secara stabil
         if (isPhoneScreenTitle) {
             var phoneEditText: AccessibilityNodeInfo? = null
             for (r in appRoots) {
@@ -274,27 +283,38 @@ class AutoScreenService : AccessibilityService() {
             if (phoneEditText != null && nextBtn != null) {
                 val actionDelay = NumberQueueManager.state.value.actionDelayMillis
                 executeLockedAction(150L) {
-                    if (lastProcessedNumber != null) {
+                    // Nomor sebelumnya sudah dikirim ke "Berikutnya" dan kini kembali ke kotak input ->
+                    // tandai SKIPPED dan geser indeks ke nomor berikutnya tepat di kotak input
+                    if (activeNumberItem != null && hasSubmittedActiveNumber) {
                         NumberQueueManager.markCurrentAs(NumberStatus.SKIPPED, "Ganti nomor")
-                        lastProcessedNumber = null
+                        activeNumberItem = null
+                        hasSubmittedActiveNumber = false
                     }
 
-                    val item = NumberQueueManager.acquireNextSequential()
+                    // Gunakan nomor aktif yang sedang berjalan jika belum disubmit;
+                    // jika belum ada nomor aktif (awal atau baru skip), ambil nomor berurutan berikutnya
+                    val item = activeNumberItem ?: NumberQueueManager.acquireNextSequential()
                     if (item == null) {
                         NumberQueueManager.setRunning(false, "Selesai (Antrean habis)")
                         return@executeLockedAction
                     }
 
-                    lastProcessedNumber = item
+                    activeNumberItem = item
                     syncClipboardForGboard(item.cleanNumber)
                     NumberQueueManager.updateStatusMessage("Ketik ${item.cleanNumber}...")
 
                     inputSingleFieldClean(phoneEditText, item.cleanNumber)
                     delay(actionDelay.coerceAtMost(500L))
 
+                    // Tandai sudah disubmit tepat sebelum menekan "Berikutnya"
+                    hasSubmittedActiveNumber = true
                     val freshNextBtn = findNodeInTargetWindows(listOf("Berikutnya", "Lanjut", "Next"), exactMatch = true)
                         ?: nextBtn
                     clickNodeOrTap(freshNextBtn)
+
+                    // Beri jeda singkat agar layar sempat berpindah dari kotak input nomor
+                    // sebelum loop polling mengevaluasi layar berikutnya
+                    delay(650L)
                 }
             }
         }
