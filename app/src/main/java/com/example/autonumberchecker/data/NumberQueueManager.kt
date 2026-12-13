@@ -145,15 +145,16 @@ object NumberQueueManager {
     }
 
     /**
-     * Mengambil nomor berurutan maju mulai dari currentIndex ke depan.
-     * Tidak melompat balik ke indeks sebelum currentIndex.
+     * Mengambil nomor aktif saat ini atau nomor berikutnya secara berurutan ke depan.
+     * Hanya dipanggil saat berada di kotak input nomor.
      */
     fun acquireNextSequential(): PhoneItem? {
-        val currentList = _state.value.items
+        val currentState = _state.value
+        val currentList = currentState.items
         if (currentList.isEmpty()) return null
 
-        val startIdx = if (_state.value.currentIndex in currentList.indices) {
-            _state.value.currentIndex
+        val startIdx = if (currentState.currentIndex in currentList.indices) {
+            currentState.currentIndex
         } else {
             0
         }
@@ -178,7 +179,7 @@ object NumberQueueManager {
 
     /**
      * Menandai nomor aktif saat ini lalu menggeser currentIndex ke nomor berikutnya (+1)
-     * secara berurutan ke depan (tidak kembali ke indeks awal).
+     * secara berurutan ke depan. Hanya dipanggil saat berada di kotak input nomor.
      */
     fun markCurrentAs(status: NumberStatus, message: String) {
         val currentState = _state.value
