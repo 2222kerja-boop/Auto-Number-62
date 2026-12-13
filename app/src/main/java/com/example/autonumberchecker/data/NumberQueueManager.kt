@@ -33,7 +33,8 @@ data class AutomationState(
     val isRunning: Boolean = false,
     val statusMessage: String = "Siap",
     val otpTimeoutSeconds: Int = 15,
-    val actionDelayMillis: Long = 800L
+    val actionDelayMillis: Long = 800L,
+    val searchQuery: String = ""
 ) {
     val totalCount: Int get() = items.size
     val verifiedCount: Int get() = items.count { it.status == NumberStatus.VERIFIED }
@@ -83,6 +84,7 @@ object NumberQueueManager {
                 items = parsedList,
                 currentIndex = initialIndex,
                 isRunning = false,
+                searchQuery = "",
                 statusMessage = if (parsedList.isEmpty()) "Nomor kosong" else "Siap dijalankan"
             )
         }
@@ -106,6 +108,34 @@ object NumberQueueManager {
             }
         }
         return name
+    }
+
+    fun updateSearchQuery(query: String) {
+        val trimmed = query.trim()
+        val currentList = _state.value.items
+        val matchedIndex = if (trimmed.isNotEmpty()) {
+            currentList.indexOfFirst { item ->
+                item.cleanNumber.contains(trimmed, ignoreCase = true) ||
+                    item.rawNumber.contains(trimmed, ignoreCase = true) ||
+                    item.fullIndonesiaNumber.contains(trimmed, ignoreCase = true)
+            }
+        } else {
+            -1
+        }
+
+        _state.update { state ->
+            state.copy(
+                searchQuery = query,
+                currentIndex = if (matchedIndex >= 0) matchedIndex else state.currentIndex,
+                statusMessage = if (trimmed.isNotEmpty() && matchedIndex >= 0) {
+                    "Ketemu #${matchedIndex + 1}: ${currentList[matchedIndex].cleanNumber}"
+                } else if (trimmed.isNotEmpty()) {
+                    "Nomor \"$trimmed\" tidak ditemukan"
+                } else {
+                    state.statusMessage
+                }
+            )
+        }
     }
 
     fun selectNumberAtIndex(index: Int): PhoneItem? {
@@ -144,10 +174,6 @@ object NumberQueueManager {
         _state.update { it.copy(statusMessage = message) }
     }
 
-    /**
-     * Mengambil nomor aktif saat ini atau nomor berikutnya secara berurutan ke depan.
-     * Hanya dipanggil saat berada di kotak input nomor.
-     */
     fun acquireNextSequential(): PhoneItem? {
         val currentState = _state.value
         val currentList = currentState.items
@@ -177,10 +203,6 @@ object NumberQueueManager {
         return target
     }
 
-    /**
-     * Menandai nomor aktif saat ini lalu menggeser currentIndex ke nomor berikutnya (+1)
-     * secara berurutan ke depan. Hanya dipanggil saat berada di kotak input nomor.
-     */
     fun markCurrentAs(status: NumberStatus, message: String) {
         val currentState = _state.value
         val currentList = currentState.items
@@ -217,6 +239,7 @@ object NumberQueueManager {
                 items = current.items.map { it.copy(status = NumberStatus.PENDING) },
                 currentIndex = if (currentList.isNotEmpty()) 0 else -1,
                 isRunning = false,
+                searchQuery = "",
                 statusMessage = "Antrean di-reset"
             )
         }
