@@ -30,11 +30,10 @@ class AutoScreenService : AccessibilityService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val isActionLocked = AtomicBoolean(false)
 
-    // Nomor yang sedang aktif diproses; tidak berubah selama di luar kotak input nomor
-    private var activeNumberItem: PhoneItem? = null
-
-    // Menandakan nomor aktif sudah diketik & tombol "Berikutnya" sudah ditekan
-    private var hasSubmittedActiveNumber = false
+    // Menyimpan nomor yang sedang diproses; tidak pernah diubah saat di luar kotak input nomor
+    private var activeNumberInFlow: PhoneItem? = null
+    // Menandakan nomor sebelumnya sudah melewati kotak input nomor dan siap diganti saat kembali ke kotak input nomor
+    private var readyToAdvanceOnNextInputScreen: Boolean = false
 
     private var lastLaunchAttemptMs = 0L
     private var screenPollerJob: Job? = null
@@ -53,13 +52,13 @@ class AutoScreenService : AccessibilityService() {
     fun startAutomationCycle() {
         screenPollerJob?.cancel()
         isActionLocked.set(false)
-        activeNumberItem = null
-        hasSubmittedActiveNumber = false
+        activeNumberInFlow = null
+        readyToAdvanceOnNextInputScreen = false
 
         screenPollerJob = serviceScope.launch {
             while (isActive && NumberQueueManager.state.value.isRunning) {
                 evaluateScreen()
-                delay(450L)
+                delay(350L)
             }
         }
     }
@@ -146,7 +145,6 @@ class AutoScreenService : AccessibilityService() {
         if (!NumberQueueManager.state.value.isRunning) return
         if (isActionLocked.get()) return
 
-        // Jika di luar WhatsApp, buka WA saja tanpa mengganti nomor aktif
         if (!isUserInsideTargetApp()) {
             NumberQueueManager.updateStatusMessage("Membuka WhatsApp...")
             executeLockedAction(250L) {
@@ -158,125 +156,116 @@ class AutoScreenService : AccessibilityService() {
         val appRoots = getTargetAppRoots()
         if (appRoots.isEmpty()) return
 
-        // 0. Pesan batas percobaan baru-baru ini -> klik "Nomor telepon salah?" / "Nomor salah?"
-        val hasRecentAttemptNotice = hasTextInTargetWindows(
-            listOf(
-                "mencoba mendaftarkan",
-                "harap tunggu sebelum meminta kode",
-                "tidak bisa mengirim sms berisi kode karena anda baru-baru ini mendaftarkan",
-                "baru-baru ini mendaftarkan"
-            )
-        )
-        val wrongPhoneNode = findNodeInTargetWindows(
-            listOf("Nomor telepon salah?", "Nomor telepon salah", "Nomor salah?", "Nomor salah")
-        )
-        if (hasRecentAttemptNotice && wrongPhoneNode != null) {
-            val actionDelay = NumberQueueManager.state.value.actionDelayMillis.coerceIn(150L, 1000L)
-            executeLockedAction(actionDelay) {
-                NumberQueueManager.updateStatusMessage("Klik Nomor telepon salah?...")
-                clickNodeOrTap(wrongPhoneNode)
+        // Cek apakah layar saat ini adalah kotak input nomor telepon
+        val isPhoneScreenTitle = hasTextInTargetWindows(listOf("Masukkan nomor telepon", "Enter your phone number"))
+        var phoneEditText: AccessibilityNodeInfo? = null
+        if (isPhoneScreenTitle) {
+            for (r in appRoots) {
+                phoneEditText = findPhoneEditText(r)
+                if (phoneEditText != null) break
             }
-            return
         }
+        val isAtPhoneInputBox = isPhoneScreenTitle && phoneEditText != null
 
-        // 1. Layar "Login tidak tersedia untuk saat ini" -> tekan kembali / back
-        val isLoginUnavailable = hasTextInTargetWindows(
-            listOf(
-                "Login tidak tersedia untuk saat ini",
-                "Login tidak tersedia",
-                "tidak bisa memasukkan Anda saat ini"
+        // Jika BUKAN di kotak input nomor, jangan pernah mengganti/menggeser nomor antrean
+        if (!isAtPhoneInputBox) {
+            // 1. Layar "Login tidak tersedia untuk saat ini" -> tekan kembali / back
+            val isLoginUnavailable = hasTextInTargetWindows(
+                listOf(
+                    "Login tidak tersedia untuk saat ini",
+                    "Login tidak tersedia",
+                    "tidak bisa memasukkan Anda saat ini"
+                )
             )
-        )
-        if (isLoginUnavailable) {
-            val actionDelay = NumberQueueManager.state.value.actionDelayMillis.coerceIn(150L, 1000L)
-            executeLockedAction(actionDelay) {
-                NumberQueueManager.updateStatusMessage("Login diblokir, kembali...")
-                performGlobalAction(GLOBAL_ACTION_BACK)
-            }
-            return
-        }
-
-        // 2. Layar minta / verifikasi kode OTP: JANGAN ganti nomor saat berada di layar OTP
-        val isOtpScreen = hasTextInTargetWindows(
-            listOf(
-                "Memverifikasi nomor Anda",
-                "Menunggu deteksi otomatis kode 6 digit",
-                "Tidak menerima kode?",
-                "Kirim ulang SMS",
-                "Resend SMS",
-                "Kode 6 digit",
-                "6-digit code"
-            )
-        )
-        if (isOtpScreen) {
-            val currentNum = activeNumberItem?.cleanNumber
-                ?: NumberQueueManager.state.value.currentItem?.cleanNumber
-                ?: "-"
-            NumberQueueManager.updateStatusMessage("Layar OTP: $currentNum")
-            return
-        }
-
-        // 3. Pilihan "Terima SMS" dan tombol "Lanjut" (tidak ganti nomor di sini)
-        val smsOptionNode = findNodeInTargetWindows(listOf("Terima SMS", "Receive SMS"))
-        val isChooseMethodSheet = smsOptionNode != null ||
-                hasTextInTargetWindows(listOf("Pilih cara memverifikasi", "Choose a way to verify"))
-        if (isChooseMethodSheet) {
-            val actionDelay = NumberQueueManager.state.value.actionDelayMillis.coerceIn(150L, 1000L)
-            executeLockedAction(actionDelay) {
-                val freshSmsNode = findNodeInTargetWindows(listOf("Terima SMS", "Receive SMS"))
-                if (freshSmsNode != null) {
-                    NumberQueueManager.updateStatusMessage("Klik Terima SMS...")
-                    clickNodeOrTap(freshSmsNode)
-                    delay(250L)
-                }
-                val lanjutBtn = findNodeInTargetWindows(listOf("Lanjut", "Continue", "Next"), exactMatch = true)
-                    ?: findNodeInTargetWindows(listOf("Lanjut", "Continue", "Next"))
-                if (lanjutBtn != null) {
-                    NumberQueueManager.updateStatusMessage("Klik Lanjut...")
-                    clickNodeOrTap(lanjutBtn)
-                }
-            }
-            return
-        }
-
-        // 4. Tombol "Verifikasi dengan cara lain" (tidak ganti nomor di sini)
-        val verifyAnotherWayBtn = findNodeInTargetWindows(
-            listOf("Verifikasi dengan cara lain", "Verify another way", "Try another way")
-        )
-        if (verifyAnotherWayBtn != null) {
-            val actionDelay = NumberQueueManager.state.value.actionDelayMillis.coerceIn(150L, 1000L)
-            executeLockedAction(actionDelay) {
-                NumberQueueManager.updateStatusMessage("Klik verifikasi lain...")
-                clickNodeOrTap(verifyAnotherWayBtn)
-            }
-            return
-        }
-
-        // 5. Pop-up konfirmasi nomor: klik Ya / OK saja (tidak ganti nomor di sini)
-        val isConfirmPopup = hasTextInTargetWindows(
-            listOf(
-                "Apakah ini nomor yang benar",
-                "Apakah nomor ini benar",
-                "Is this the correct number",
-                "Kami akan memverifikasi",
-                "We will be verifying"
-            )
-        )
-        if (isConfirmPopup) {
-            val confirmBtn = findNodeInTargetWindows(listOf("Ya", "Yes", "Oke", "OK"), exactMatch = true)
-                ?: findNodeInTargetWindows(listOf("Ya", "Yes", "Oke", "OK"))
-            if (confirmBtn != null) {
-                executeLockedAction(200L) {
-                    NumberQueueManager.updateStatusMessage("Konfirmasi nomor...")
-                    clickNodeOrTap(confirmBtn)
+            if (isLoginUnavailable) {
+                val actionDelay = NumberQueueManager.state.value.actionDelayMillis.coerceIn(150L, 1000L)
+                executeLockedAction(actionDelay) {
+                    NumberQueueManager.updateStatusMessage("Login diblokir, kembali...")
+                    performGlobalAction(GLOBAL_ACTION_BACK)
                 }
                 return
             }
-        }
 
-        // 6. Layar pembuka WhatsApp ("Setuju dan lanjutkan") (tidak ganti nomor di sini)
-        val isPhoneScreenTitle = hasTextInTargetWindows(listOf("Masukkan nomor telepon", "Enter your phone number"))
-        if (!isPhoneScreenTitle) {
+            // 2. Pesan batas percobaan baru-baru ini -> klik "Nomor telepon salah?" / "Nomor salah?"
+            val hasRecentAttemptNotice = hasTextInTargetWindows(
+                listOf(
+                    "mencoba mendaftarkan",
+                    "harap tunggu sebelum meminta kode",
+                    "tidak bisa mengirim sms berisi kode karena anda baru-baru ini mendaftarkan",
+                    "baru-baru ini mendaftarkan"
+                )
+            )
+            val wrongPhoneNode = findNodeInTargetWindows(
+                listOf("Nomor telepon salah?", "Nomor telepon salah", "Nomor salah?", "Nomor salah")
+            )
+            if (hasRecentAttemptNotice && wrongPhoneNode != null) {
+                val actionDelay = NumberQueueManager.state.value.actionDelayMillis.coerceIn(150L, 1000L)
+                executeLockedAction(actionDelay) {
+                    NumberQueueManager.updateStatusMessage("Klik Nomor telepon salah?...")
+                    clickNodeOrTap(wrongPhoneNode)
+                }
+                return
+            }
+
+            // 3. Pilihan "Terima SMS" dan tombol "Lanjut"
+            val smsOptionNode = findNodeInTargetWindows(listOf("Terima SMS", "Receive SMS"))
+            val isChooseMethodSheet = smsOptionNode != null ||
+                    hasTextInTargetWindows(listOf("Pilih cara memverifikasi", "Choose a way to verify"))
+            if (isChooseMethodSheet) {
+                val actionDelay = NumberQueueManager.state.value.actionDelayMillis.coerceIn(150L, 1000L)
+                executeLockedAction(actionDelay) {
+                    val freshSmsNode = findNodeInTargetWindows(listOf("Terima SMS", "Receive SMS"))
+                    if (freshSmsNode != null) {
+                        NumberQueueManager.updateStatusMessage("Klik Terima SMS...")
+                        clickNodeOrTap(freshSmsNode)
+                        delay(250L)
+                    }
+                    val lanjutBtn = findNodeInTargetWindows(listOf("Lanjut", "Continue", "Next"), exactMatch = true)
+                        ?: findNodeInTargetWindows(listOf("Lanjut", "Continue", "Next"))
+                    if (lanjutBtn != null) {
+                        NumberQueueManager.updateStatusMessage("Klik Lanjut...")
+                        clickNodeOrTap(lanjutBtn)
+                    }
+                }
+                return
+            }
+
+            // 4. Tombol "Verifikasi dengan cara lain"
+            val verifyAnotherWayBtn = findNodeInTargetWindows(
+                listOf("Verifikasi dengan cara lain", "Verify another way", "Try another way")
+            )
+            if (verifyAnotherWayBtn != null) {
+                val actionDelay = NumberQueueManager.state.value.actionDelayMillis.coerceIn(150L, 1000L)
+                executeLockedAction(actionDelay) {
+                    NumberQueueManager.updateStatusMessage("Klik verifikasi lain...")
+                    clickNodeOrTap(verifyAnotherWayBtn)
+                }
+                return
+            }
+
+            // 5. Pop-up konfirmasi nomor: klik Ya / OK saja, nomor tidak berubah
+            val isConfirmPopup = hasTextInTargetWindows(
+                listOf(
+                    "Apakah ini nomor yang benar",
+                    "Apakah nomor ini benar",
+                    "Is this the correct number",
+                    "Kami akan memverifikasi",
+                    "We will be verifying"
+                )
+            )
+            if (isConfirmPopup) {
+                val confirmBtn = findNodeInTargetWindows(listOf("Ya", "Yes", "Oke", "OK"), exactMatch = true)
+                    ?: findNodeInTargetWindows(listOf("Ya", "Yes", "Oke", "OK"))
+                if (confirmBtn != null) {
+                    executeLockedAction(200L) {
+                        NumberQueueManager.updateStatusMessage("Konfirmasi nomor...")
+                        clickNodeOrTap(confirmBtn)
+                    }
+                    return
+                }
+            }
+
+            // 6. Layar pembuka WhatsApp ("Setuju dan lanjutkan")
             val enterBtn = findNodeInTargetWindows(
                 listOf("Setuju dan lanjutkan", "Agree and continue")
             )
@@ -287,47 +276,45 @@ class AutoScreenService : AccessibilityService() {
                 }
                 return
             }
+
+            return
         }
 
-        // 7. HANYA di kotak memasukkan nomor telepon: kelola & ganti nomor secara stabil
-        if (isPhoneScreenTitle) {
-            var phoneEditText: AccessibilityNodeInfo? = null
-            for (r in appRoots) {
-                phoneEditText = findPhoneEditText(r)
-                if (phoneEditText != null) break
-            }
-            val nextBtn = findNodeInTargetWindows(listOf("Berikutnya", "Lanjut", "Next"), exactMatch = true)
-                ?: findNodeInTargetWindows(listOf("Berikutnya", "Lanjut", "Next"))
+        // 7. HANYA DI KOTAK INPUT NOMOR: ganti/ambil nomor dan proses input + Berikutnya
+        val nextBtn = findNodeInTargetWindows(listOf("Berikutnya", "Lanjut", "Next"), exactMatch = true)
+            ?: findNodeInTargetWindows(listOf("Berikutnya", "Lanjut", "Next"))
 
-            if (phoneEditText != null && nextBtn != null) {
-                val actionDelay = NumberQueueManager.state.value.actionDelayMillis
-                executeLockedAction(150L) {
-                    if (activeNumberItem != null && hasSubmittedActiveNumber) {
-                        NumberQueueManager.markCurrentAs(NumberStatus.SKIPPED, "Ganti nomor")
-                        activeNumberItem = null
-                        hasSubmittedActiveNumber = false
-                    }
-
-                    val item = activeNumberItem ?: NumberQueueManager.acquireNextSequential()
-                    if (item == null) {
-                        NumberQueueManager.setRunning(false, "Selesai (Antrean habis)")
-                        return@executeLockedAction
-                    }
-
-                    activeNumberItem = item
-                    syncClipboardForGboard(item.cleanNumber)
-                    NumberQueueManager.updateStatusMessage("Ketik ${item.cleanNumber}...")
-
-                    inputSingleFieldClean(phoneEditText, item.cleanNumber)
-                    delay(actionDelay.coerceAtMost(500L))
-
-                    hasSubmittedActiveNumber = true
-                    val freshNextBtn = findNodeInTargetWindows(listOf("Berikutnya", "Lanjut", "Next"), exactMatch = true)
-                        ?: nextBtn
-                    clickNodeOrTap(freshNextBtn)
-
-                    delay(650L)
+        if (phoneEditText != null && nextBtn != null) {
+            val actionDelay = NumberQueueManager.state.value.actionDelayMillis
+            executeLockedAction(150L) {
+                // Jika nomor sebelumnya sudah pernah dikirim ke layar berikut lalu kembali ke kotak input nomor,
+                // tandai nomor sebelumnya dan geser ke nomor berikutnya HANYA di titik ini
+                if (readyToAdvanceOnNextInputScreen && activeNumberInFlow != null) {
+                    NumberQueueManager.markCurrentAs(NumberStatus.SKIPPED, "Ganti nomor")
+                    activeNumberInFlow = null
+                    readyToAdvanceOnNextInputScreen = false
                 }
+
+                val item = activeNumberInFlow ?: NumberQueueManager.acquireNextSequential()
+                if (item == null) {
+                    NumberQueueManager.setRunning(false, "Selesai (Antrean habis)")
+                    return@executeLockedAction
+                }
+
+                activeNumberInFlow = item
+                syncClipboardForGboard(item.cleanNumber)
+                NumberQueueManager.updateStatusMessage("Ketik ${item.cleanNumber}...")
+
+                inputSingleFieldClean(phoneEditText, item.cleanNumber)
+                delay(actionDelay.coerceAtMost(500L))
+
+                val freshNextBtn = findNodeInTargetWindows(listOf("Berikutnya", "Lanjut", "Next"), exactMatch = true)
+                    ?: nextBtn
+                clickNodeOrTap(freshNextBtn)
+
+                // Setelah klik Berikutnya dari kotak input nomor, tandai bahwa bila kembali lagi
+                // ke kotak input nomor barulah boleh berganti ke nomor berikutnya
+                readyToAdvanceOnNextInputScreen = true
             }
         }
     }
