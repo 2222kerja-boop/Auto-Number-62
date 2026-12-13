@@ -30,11 +30,10 @@ class AutoScreenService : AccessibilityService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val isActionLocked = AtomicBoolean(false)
 
-    // Nomor yang sedang aktif dikerjakan saat ini (jangan diganti di luar kotak input nomor)
+    // Nomor yang sedang aktif diproses; tidak berubah selama di luar kotak input nomor
     private var activeNumberItem: PhoneItem? = null
 
-    // True hanya setelah nomor aktif diketik & tombol "Berikutnya" ditekan,
-    // menandakan nomor tersebut sudah meninggalkan kotak input dan sedang diproses di layar berikut.
+    // Menandakan nomor aktif sudah diketik & tombol "Berikutnya" sudah ditekan
     private var hasSubmittedActiveNumber = false
 
     private var lastLaunchAttemptMs = 0L
@@ -159,24 +158,7 @@ class AutoScreenService : AccessibilityService() {
         val appRoots = getTargetAppRoots()
         if (appRoots.isEmpty()) return
 
-        // 1. Layar "Login tidak tersedia untuk saat ini" -> tekan kembali / back (tidak ganti nomor di sini)
-        val isLoginUnavailable = hasTextInTargetWindows(
-            listOf(
-                "Login tidak tersedia untuk saat ini",
-                "Login tidak tersedia",
-                "tidak bisa memasukkan Anda saat ini"
-            )
-        )
-        if (isLoginUnavailable) {
-            val actionDelay = NumberQueueManager.state.value.actionDelayMillis.coerceIn(150L, 1000L)
-            executeLockedAction(actionDelay) {
-                NumberQueueManager.updateStatusMessage("Login diblokir, kembali...")
-                performGlobalAction(GLOBAL_ACTION_BACK)
-            }
-            return
-        }
-
-        // 2. Pesan batas percobaan baru-baru ini -> klik "Nomor telepon salah?" / "Nomor salah?" (tidak ganti nomor di sini)
+        // 0. Pesan batas percobaan baru-baru ini -> klik "Nomor telepon salah?" / "Nomor salah?"
         val hasRecentAttemptNotice = hasTextInTargetWindows(
             listOf(
                 "mencoba mendaftarkan",
@@ -194,6 +176,43 @@ class AutoScreenService : AccessibilityService() {
                 NumberQueueManager.updateStatusMessage("Klik Nomor telepon salah?...")
                 clickNodeOrTap(wrongPhoneNode)
             }
+            return
+        }
+
+        // 1. Layar "Login tidak tersedia untuk saat ini" -> tekan kembali / back
+        val isLoginUnavailable = hasTextInTargetWindows(
+            listOf(
+                "Login tidak tersedia untuk saat ini",
+                "Login tidak tersedia",
+                "tidak bisa memasukkan Anda saat ini"
+            )
+        )
+        if (isLoginUnavailable) {
+            val actionDelay = NumberQueueManager.state.value.actionDelayMillis.coerceIn(150L, 1000L)
+            executeLockedAction(actionDelay) {
+                NumberQueueManager.updateStatusMessage("Login diblokir, kembali...")
+                performGlobalAction(GLOBAL_ACTION_BACK)
+            }
+            return
+        }
+
+        // 2. Layar minta / verifikasi kode OTP: JANGAN ganti nomor saat berada di layar OTP
+        val isOtpScreen = hasTextInTargetWindows(
+            listOf(
+                "Memverifikasi nomor Anda",
+                "Menunggu deteksi otomatis kode 6 digit",
+                "Tidak menerima kode?",
+                "Kirim ulang SMS",
+                "Resend SMS",
+                "Kode 6 digit",
+                "6-digit code"
+            )
+        )
+        if (isOtpScreen) {
+            val currentNum = activeNumberItem?.cleanNumber
+                ?: NumberQueueManager.state.value.currentItem?.cleanNumber
+                ?: "-"
+            NumberQueueManager.updateStatusMessage("Layar OTP: $currentNum")
             return
         }
 
@@ -283,16 +302,12 @@ class AutoScreenService : AccessibilityService() {
             if (phoneEditText != null && nextBtn != null) {
                 val actionDelay = NumberQueueManager.state.value.actionDelayMillis
                 executeLockedAction(150L) {
-                    // Nomor sebelumnya sudah dikirim ke "Berikutnya" dan kini kembali ke kotak input ->
-                    // tandai SKIPPED dan geser indeks ke nomor berikutnya tepat di kotak input
                     if (activeNumberItem != null && hasSubmittedActiveNumber) {
                         NumberQueueManager.markCurrentAs(NumberStatus.SKIPPED, "Ganti nomor")
                         activeNumberItem = null
                         hasSubmittedActiveNumber = false
                     }
 
-                    // Gunakan nomor aktif yang sedang berjalan jika belum disubmit;
-                    // jika belum ada nomor aktif (awal atau baru skip), ambil nomor berurutan berikutnya
                     val item = activeNumberItem ?: NumberQueueManager.acquireNextSequential()
                     if (item == null) {
                         NumberQueueManager.setRunning(false, "Selesai (Antrean habis)")
@@ -306,14 +321,11 @@ class AutoScreenService : AccessibilityService() {
                     inputSingleFieldClean(phoneEditText, item.cleanNumber)
                     delay(actionDelay.coerceAtMost(500L))
 
-                    // Tandai sudah disubmit tepat sebelum menekan "Berikutnya"
                     hasSubmittedActiveNumber = true
                     val freshNextBtn = findNodeInTargetWindows(listOf("Berikutnya", "Lanjut", "Next"), exactMatch = true)
                         ?: nextBtn
                     clickNodeOrTap(freshNextBtn)
 
-                    // Beri jeda singkat agar layar sempat berpindah dari kotak input nomor
-                    // sebelum loop polling mengevaluasi layar berikutnya
                     delay(650L)
                 }
             }
