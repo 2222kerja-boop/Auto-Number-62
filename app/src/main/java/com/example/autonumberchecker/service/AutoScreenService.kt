@@ -167,7 +167,7 @@ class AutoScreenService : AccessibilityService() {
             return
         }
 
-        // 2. Pesan batas percobaan baru-baru ini -> klik "Nomor telepon salah?" / "Nomor salah?" agar kembali ke input nomor
+        // 2. Pesan batas percobaan baru-baru ini -> klik "Nomor telepon salah?" / "Nomor salah?"
         val hasRecentAttemptNotice = hasTextInTargetWindows(
             listOf(
                 "mencoba mendaftarkan",
@@ -279,7 +279,7 @@ class AutoScreenService : AccessibilityService() {
                         lastProcessedNumber = null
                     }
 
-                    val item = NumberQueueManager.acquireNextPending()
+                    val item = NumberQueueManager.acquireNextSequential()
                     if (item == null) {
                         NumberQueueManager.setRunning(false, "Selesai (Antrean habis)")
                         return@executeLockedAction
